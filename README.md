@@ -18,7 +18,7 @@ question-bank is a local-first engine for building a personal question bank from
 
 Ingestion is adapter-based. A generic CSV adapter maps any tabular source through a column-mapping manifest. A deterministic adapter handles the exam-board PDF formats already supported (FGV, IADES, Cesgranrio, FCPC). For any other PDF with a text layer, a language-model adapter extracts candidates one page batch at a time, validates them strictly, and quarantines anything it cannot trust. Scanned PDFs without a text layer are refused: there is no OCR and no guessing.
 
-Retrieval comes from a separate search layer: a local BM25 index that works with no API key, plus optional semantic search through your own embedding endpoint. An MCP server exposes the bank to coding agents, and a web UI browses it. Nothing leaves your machine except the page text you deliberately send to the extraction model and the query chunks you deliberately send to the embedding endpoint.
+Retrieval comes from a separate search layer: a local BM25 index that works with no API key, plus optional semantic search through your own embedding endpoint. An MCP server exposes the bank to coding agents, and a web UI browses it. During ordinary local use, nothing leaves your machine except the page text you deliberately send to the extraction model and the query chunks you deliberately send to the embedding endpoint. If you opt in to ChatGPT through Secure MCP Tunnel, tool arguments and returned bank data also leave your machine through that connection.
 
 ## How ingestion works
 
@@ -65,6 +65,55 @@ Or declare your own source in `reports/sources.json` next to your bank (CSV, exa
 ```
 
 CSV ingestion works offline. PDF ingestion through the LLM adapter needs an OpenRouter key and uses the model in `QUESTION_EXTRACT_MODEL` (default `openai/gpt-4o-mini`) at temperature 0, with one bounded repair call per batch.
+
+## ChatGPT through a private MCP tunnel
+
+The packaged `question-bank-mcp` executable speaks MCP over stdio. [OpenAI Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) can connect that private process to ChatGPT through outbound HTTPS, without opening an inbound port or deploying a public MCP endpoint.
+
+1. Install the package in a checkout and choose the bank to serve. `QUESTION_BANK_ROOT` must point to the bank directory containing `questions/`, which can be outside the checkout:
+
+   ```bash
+   cd /path/to/question-bank
+   uv sync --locked
+   ```
+
+   This installs the executable at `/path/to/question-bank/.venv/bin/question-bank-mcp`.
+
+2. Create or select a tunnel in OpenAI Platform tunnel settings and obtain its `tunnel_id` and a restricted runtime API key. Install `tunnel-client` using the OpenAI guide, then configure it to launch the installed executable with your bank path:
+
+   ```bash
+   read -rsp "OpenAI runtime API key: " CONTROL_PLANE_API_KEY; echo
+   export CONTROL_PLANE_API_KEY
+   TUNNEL_ID="<tunnel-id>"
+
+   tunnel-client init \
+     --sample sample_mcp_stdio_local \
+     --profile question-bank \
+     --tunnel-id "$TUNNEL_ID" \
+     --mcp-command "env QUESTION_BANK_ROOT=/path/to/your/bank /path/to/question-bank/.venv/bin/question-bank-mcp"
+
+   tunnel-client doctor --profile question-bank --explain
+   tunnel-client run --profile question-bank
+   ```
+
+   Keep `tunnel-client run` healthy while discovering and calling tools. Do not put the runtime key in the MCP command, source files, or shell history.
+
+3. In ChatGPT, open **Plugins**, select the plus button, then **Add custom MCP server** and choose **Tunnel** under **Connection**. Select the same tunnel or enter its `tunnel_id`, configure authentication, review the risk warning, and create the plugin. With the tunnel client running, discovery should expose `search-questions`, `get-question`, `list-topics`, and `get-stats`; all four carry the MCP read-only annotation.
+
+   For an answer-safe example, ask ChatGPT to use the Question Bank plugin's `get-question` tool with:
+
+   ```json
+   {"id": "<question-id>"}
+   ```
+
+   The default `practice` view returns the stored question without its `answer` or `rubric`. Use `search-questions` first if you need to find an ID.
+
+### Access and data boundaries
+
+- Associate the tunnel only with the intended Platform organization and ChatGPT workspace. Tunnel creation/editing requires Tunnels **Read + Manage**; running the client and selecting the tunnel require **Read + Use**. ChatGPT workspace permissions for custom MCP servers apply separately.
+- Use a runtime key with only the required tunnel permissions, protect the bank with local filesystem permissions, and restrict plugin access to the people authorized to read it. The stdio server provides no authentication layer of its own.
+- Read-only tools do not write to the bank, but their results can still be sensitive: `get-question` supports a `solution` view with answers and rubrics, and `get-stats` returns practice performance.
+- When ChatGPT uses the plugin, tool arguments and results—including question content and requested statistics—travel through the tunnel to OpenAI and ChatGPT. Normal ChatGPT app-level logging still applies. Do not connect a private bank until its organization, workspace, and plugin access boundaries are verified.
 
 ## What is inside
 

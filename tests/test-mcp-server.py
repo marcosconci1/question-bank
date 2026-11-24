@@ -1,9 +1,13 @@
-"""In-process MCP protocol tests for the read-only question-bank server."""
+"""MCP protocol tests for the read-only question-bank server."""
 
 import json
+import sys
+from pathlib import Path
 
 import pytest
+from mcp import ClientSession
 from mcp.client import Client
+from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from question_bank.mcp_server import create_server
 
@@ -254,3 +258,64 @@ async def test_get_stats_aggregates_tags_exams_and_weeks(fixture_bank, monkeypat
         {"week": "2024-W01", "total": 2, "correct": 1, "incorrect": 1, "accuracy": 0.5},
         {"week": "2024-W02", "total": 1, "correct": 0, "incorrect": 1, "accuracy": 0.0},
     ]
+
+
+@pytest.fixture
+def stdio_demo_bank(tmp_path):
+    questions = tmp_path / "questions"
+    questions.mkdir()
+    question = {
+        "id": "demo-2025-01",
+        "exam": "demo",
+        "year": 2025,
+        "status": "active",
+        "stem": "Which structure stores key-value pairs?",
+        "options": ["Hash table", "Stack"],
+        "answer": "A",
+        "rubric": "Select the hash table.",
+        "tags": ["data-structures"],
+    }
+    (questions / f"{question['id']}.json").write_text(json.dumps(question), encoding="utf-8")
+    return tmp_path, question
+
+
+def _stdio_server(root):
+    executable = Path(sys.executable).with_name("question-bank-mcp")
+    assert executable.is_file(), "question-bank-mcp must be installed in the test environment"
+    return StdioServerParameters(
+        command=str(executable),
+        env={"QUESTION_BANK_ROOT": str(root), "QUESTION_BANK_USER": "demo"},
+    )
+
+
+@pytest.mark.anyio
+async def test_stdio_discovery_marks_all_tools_read_only(stdio_demo_bank):
+    root, _ = stdio_demo_bank
+    async with stdio_client(_stdio_server(root)) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            tools = (await session.list_tools()).tools
+
+    assert {
+        tool.name: tool.annotations.read_only_hint if tool.annotations else None
+        for tool in tools
+    } == {
+        "search-questions": True,
+        "get-question": True,
+        "list-topics": True,
+        "get-stats": True,
+    }
+
+
+@pytest.mark.anyio
+async def test_stdio_question_uses_practice_view_by_default(stdio_demo_bank):
+    root, question = stdio_demo_bank
+    async with stdio_client(_stdio_server(root)) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            result = await session.call_tool("get-question", {"id": question["id"]})
+
+    practice = _tool_data(result)
+    assert practice == {key: value for key, value in question.items() if key not in {"answer", "rubric"}}
+    assert "answer" not in practice
+    assert "rubric" not in practice

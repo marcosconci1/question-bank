@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
 
 from question_bank import answers
 from question_bank.corrections import apply_corrections, load_corrections
@@ -330,7 +331,11 @@ def create_server(
         description="Read-only retrieval, topic browsing, and stats over the question bank.",
     )
 
-    @server.tool(name="search-questions", description="Return ranked questions that best match a student objective.")
+    @server.tool(
+        name="search-questions",
+        description="Return ranked questions that best match a student objective.",
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
     def search_questions(objective: str, filters: dict[str, Any] = {}, limit: int = 10) -> list[dict[str, Any]]:
         """Search the bank using semantic search when available, falling back to local BM25."""
         if not isinstance(objective, str) or not objective.strip():
@@ -402,6 +407,7 @@ def create_server(
     @server.tool(
         name="get-question",
         description="Return a stored question in answer-safe practice view (default) or solution view.",
+        annotations=ToolAnnotations(readOnlyHint=True),
     )
     def get_question(id: str, view: str = "practice") -> dict[str, Any]:
         """Read one question: practice view omits answer/rubric; solution view includes them."""
@@ -415,6 +421,7 @@ def create_server(
     @server.tool(
         name="list-topics",
         description="List registered topic tags (slug, name, level) with active question counts and per-year frequency.",
+        annotations=ToolAnnotations(readOnlyHint=True),
     )
     def list_topics(
         query: str | None = None,
@@ -424,7 +431,11 @@ def create_server(
         """List registered topics with active counts and by_year breakdown."""
         return _list_topics(root, query=query, level=level, limit=limit)
 
-    @server.tool(name="get-stats", description="Return accuracy aggregations from the append-only answer log.")
+    @server.tool(
+        name="get-stats",
+        description="Return accuracy aggregations from the append-only answer log.",
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
     def get_stats() -> dict[str, Any]:
         """Read aggregate practice statistics without writing any bank data."""
         return _calculate_stats(answer_log)
