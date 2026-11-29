@@ -141,7 +141,7 @@ The packaged `question-bank-mcp` executable speaks MCP over stdio. [OpenAI Secur
      --unix-socket /run/user/<uid>/question-bank-mcp/mcp.sock
    ```
 
-   By default, the verifier discovers the provider's JWKS from `<oauth-issuer-url>` and enforces that `jwks_uri` is a public HTTPS URL on the exact same origin as the issuer; you can also pin it explicitly with `--jwks-url "<same-origin-jwks-url>"`. The server refuses to bind if configuration is invalid or the socket parent is not a caller-owned `0700` directory.
+   By default, the verifier discovers the provider's JWKS from `<oauth-issuer-url>` and enforces that `jwks_uri` is a public HTTPS URL on the exact same origin as the issuer; you can also pin it explicitly with `--jwks-url "<same-origin-jwks-url>"`. The server binds the Unix socket with owner-only (`0600`) permissions, refuses to bind if configuration is invalid, the socket parent is not a caller-owned `0700` directory, or an active socket already exists at that path, and removes its socket on shutdown.
 
 4. Point your Secure MCP Tunnel HTTP profile for `<tunnel-id>` at the Unix socket (`/run/user/<uid>/question-bank-mcp/mcp.sock`) targeting `http://localhost/mcp`, and configure the custom MCP server in ChatGPT with OAuth using the Question Bank client credentials and scope `question-bank:read`. Protected-resource metadata advertises `http://localhost/mcp` for tunnel rewriting, while the token verifier pins the external `<question-bank-resource-url>` audience (supporting both string and array `aud` claims), RS256 signatures with a non-empty `kid`, the fixed issuer, the exact `<owner-subject>`, token expiration, and the `question-bank:read` scope.
 

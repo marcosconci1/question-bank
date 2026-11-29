@@ -4,8 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
 import time
 from typing import Any
 
@@ -21,11 +32,13 @@ from question_bank.mcp_owner import (
     JWKS_CACHE_SECONDS,
     LOCAL_RESOURCE_URL,
     REQUIRED_SCOPE,
+    UNIX_SOCKET_MODE,
     OwnerOAuthSettings,
     OwnerTokenVerifier,
     create_owner_app,
     discover_jwks_url,
     main as owner_main,
+    open_private_unix_socket,
     validate_bank_root,
     validate_unix_socket_parent,
 )
@@ -45,6 +58,7 @@ PUBLIC_JWK.update({"kid": "synthetic-key-1", "use": "sig", "alg": "RS256"})
 OTHER_JWK = jwt.algorithms.RSAAlgorithm.to_jwk(OTHER_KEY.public_key(), as_dict=True)
 OTHER_JWK.update({"kid": "synthetic-key-1", "use": "sig", "alg": "RS256"})
 DROP = object()
+REAL_JWKS_FETCH_DATA = jwt.PyJWKClient.fetch_data
 
 
 @pytest.fixture(autouse=True)
@@ -363,13 +377,18 @@ def test_invalid_configuration_fails_before_binding(tmp_path: Path, synthetic_ba
 
     bind_attempts: list[Any] = []
 
-    def forbid_uvicorn_run(self: Any) -> None:
-        bind_attempts.append(self)
+    def forbid_uvicorn_run(self: Any, *args: Any, **kwargs: Any) -> None:
+        bind_attempts.append((self, args, kwargs))
         raise AssertionError("uvicorn.Server.run must not be reached on invalid configuration")
+
+    def forbid_socket_bind(*args: Any, **kwargs: Any) -> Any:
+        bind_attempts.append((args, kwargs))
+        raise AssertionError("open_private_unix_socket must not be reached on invalid configuration")
 
     import uvicorn
 
     monkeypatch.setattr(uvicorn.Server, "run", forbid_uvicorn_run)
+    monkeypatch.setattr(mcp_owner, "open_private_unix_socket", forbid_socket_bind)
 
     invalid_cli_cases: list[list[str]] = [
         # Non-HTTPS issuer
@@ -552,3 +571,257 @@ def test_jwks_cache_refreshes_without_indefinite_key_cache(monkeypatch):
     clock[0] += JWKS_CACHE_SECONDS + 1
     verifier._jwks.get_jwk_set()
     assert len(fetches) == 2
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path: Path, timeout: float = 5.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(os.fspath(self._socket_path))
+        self.sock = sock
+
+
+def _request_over_unix_socket(
+    socket_path: Path,
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 5.0,
+) -> tuple[int, dict[str, str], str]:
+    conn = _UnixHTTPConnection(socket_path, timeout=timeout)
+    try:
+        req_headers = {"Host": "localhost"}
+        if headers:
+            req_headers.update(headers)
+        conn.request(method, path, body=body, headers=req_headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, resp_headers, raw
+    finally:
+        conn.close()
+
+
+def test_open_private_unix_socket_permissions_active_stale_and_owned_cleanup():
+    sock_dir = Path(tempfile.mkdtemp(prefix="qb-uds-"))
+    os.chmod(sock_dir, 0o700)
+    try:
+        sock_path = sock_dir / "mcp.sock"
+
+        # Restrictive 0600 bind even under a permissive process umask, restoring umask and cleaning up.
+        previous_umask = os.umask(0o000)
+        try:
+            with open_private_unix_socket(sock_path) as owned:
+                info = os.lstat(sock_path)
+                assert stat.S_ISSOCK(info.st_mode)
+                assert info.st_uid == os.geteuid()
+                assert stat.S_IMODE(info.st_mode) == UNIX_SOCKET_MODE
+                assert owned.socket.family == socket.AF_UNIX
+                # Active listener refuses a second bind without overwriting or unlinking the socket.
+                active_id = (info.st_dev, info.st_ino)
+                with pytest.raises(ValueError, match="already active"):
+                    with open_private_unix_socket(sock_path):
+                        pass
+                still_info = os.lstat(sock_path)
+                assert (still_info.st_dev, still_info.st_ino) == active_id
+                assert stat.S_IMODE(still_info.st_mode) == UNIX_SOCKET_MODE
+            assert not sock_path.exists()
+            current_umask = os.umask(previous_umask)
+            assert current_umask == 0o000
+        finally:
+            os.umask(previous_umask)
+
+        # Confirmed stale socket (bound then closed without unlink) is safely replaced and cleaned up.
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(os.fspath(sock_path))
+        stale_info = os.lstat(sock_path)
+        stale.close()
+        assert sock_path.exists()
+        with open_private_unix_socket(sock_path):
+            fresh_info = os.lstat(sock_path)
+            assert stat.S_ISSOCK(fresh_info.st_mode)
+            assert stat.S_IMODE(fresh_info.st_mode) == UNIX_SOCKET_MODE
+            assert (fresh_info.st_dev, fresh_info.st_ino) != (stale_info.st_dev, stale_info.st_ino)
+        assert not sock_path.exists()
+
+        # Shutdown cleanup must never unlink a different inode that replaced our socket path.
+        replacement = sock_dir / "replacement.sock"
+        with open_private_unix_socket(sock_path):
+            sock_path.unlink()
+            other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                other.bind(os.fspath(replacement))
+                replacement.rename(sock_path)
+                replaced_info = os.lstat(sock_path)
+                replaced_id = (replaced_info.st_dev, replaced_info.st_ino)
+            finally:
+                other.close()
+        assert sock_path.exists()
+        after_info = os.lstat(sock_path)
+        assert (after_info.st_dev, after_info.st_ino) == replaced_id
+        sock_path.unlink()
+
+        # Non-socket target is rejected and left untouched.
+        regular = sock_dir / "regular.txt"
+        regular.write_text("keep", encoding="utf-8")
+        with pytest.raises(ValueError, match="not a socket"):
+            with open_private_unix_socket(regular):
+                pass
+        assert regular.read_text(encoding="utf-8") == "keep"
+    finally:
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+def test_installed_entrypoint_binds_owner_only_unix_socket_and_returns_401(synthetic_bank):
+    root, _ = synthetic_bank
+    entry_point = Path(sys.executable).parent / "question-bank-mcp-owner"
+    assert entry_point.is_file() and os.access(entry_point, os.X_OK)
+
+    sock_dir = Path(tempfile.mkdtemp(prefix="qb-uds-"))
+    os.chmod(sock_dir, 0o700)
+    sock_path = sock_dir / "m.sock"
+    assert len(os.fspath(sock_path).encode("utf-8")) < 100
+
+    cmd = [
+        str(entry_point),
+        "--issuer-url", ISSUER,
+        "--resource-url", RESOURCE,
+        "--jwks-url", JWKS_URL,
+        "--owner-sub", OWNER_SUB,
+        "--bank-root", str(root),
+        "--unix-socket", str(sock_path),
+    ]
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        umask=0o000,
+    )
+    try:
+        deadline = time.monotonic() + 60.0
+        response: tuple[int, dict[str, str], str] | None = None
+        last_error: Exception | None = None
+        payload = json.dumps(initialize_request()).encode("utf-8")
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=5)
+                raise AssertionError(
+                    f"question-bank-mcp-owner exited early with {proc.returncode}: stdout={out!r} stderr={err!r}"
+                )
+            if sock_path.exists():
+                try:
+                    response = _request_over_unix_socket(
+                        sock_path,
+                        "POST",
+                        "/mcp",
+                        body=payload,
+                        headers={"Content-Type": "application/json"},
+                        timeout=2.0,
+                    )
+                    break
+                except OSError as exc:
+                    last_error = exc
+            time.sleep(0.05)
+
+        assert response is not None, f"timed out waiting for Unix socket server: {last_error!r}"
+
+        # Verify socket inode is owner-only (0600) rather than uvicorn's 0666.
+        info = os.lstat(sock_path)
+        assert stat.S_ISSOCK(info.st_mode)
+        assert info.st_uid == os.geteuid()
+        assert stat.S_IMODE(info.st_mode) == 0o600
+        active_id = (info.st_dev, info.st_ino)
+
+        # Verify unauthorized MCP request returns HTTP 401 with resource_metadata challenge.
+        status, resp_headers, body = response
+        assert status == 401
+        assert json.loads(body) == {
+            "error": "invalid_token",
+            "error_description": "Authentication required",
+        }
+        assert f'resource_metadata="{METADATA_URL}"' in resp_headers["www-authenticate"]
+        assert "Traceback" not in body
+
+        # A second invocation against the active socket fails cleanly without overwriting it.
+        second = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        assert second.returncode != 0
+        assert "already active" in second.stderr
+        assert "Traceback" not in second.stderr
+        still_info = os.lstat(sock_path)
+        assert (still_info.st_dev, still_info.st_ino) == active_id
+        assert stat.S_IMODE(still_info.st_mode) == 0o600
+
+        # Graceful shutdown cleans up the owned socket.
+        proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            raise
+        assert proc.returncode in (0, -signal.SIGTERM)
+        assert not sock_path.exists()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+def test_jwks_and_discovery_refuse_http_redirects(monkeypatch):
+    # Restore real PyJWKClient.fetch_data so upstream redirect refusal is exercised directly.
+    monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", REAL_JWKS_FETCH_DATA)
+    target_hits: list[str] = []
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/target")
+                self.end_headers()
+                return
+            target_hits.append(self.path)
+            body = json.dumps({"issuer": ISSUER, "jwks_uri": JWKS_URL, "keys": [PUBLIC_JWK]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), RedirectHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        redirect_url = f"http://127.0.0.1:{server.server_port}/redirect"
+
+        with pytest.raises(ValueError, match="failed to fetch issuer discovery metadata"):
+            mcp_owner._fetch_discovery_json(redirect_url, timeout=5.0)
+        assert target_hits == []
+
+        client = jwt.PyJWKClient(redirect_url, timeout=5.0)
+        with pytest.raises(jwt.PyJWKClientConnectionError):
+            client.fetch_data()
+        assert target_hits == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

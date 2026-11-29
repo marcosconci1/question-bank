@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import ipaddress
 import json
 import os
 from pathlib import Path
+import socket
 import stat
 import threading
 import time
@@ -24,6 +27,9 @@ JWKS_TIMEOUT_SECONDS = 5.0
 JWKS_CACHE_SECONDS = 300.0
 MAX_TOKEN_CHARS = 8192
 MAX_DISCOVERY_BYTES = 65536
+UNIX_SOCKET_MODE = 0o600
+UNIX_SOCKET_BACKLOG = 2048
+UNIX_SOCKET_PROBE_TIMEOUT_SECONDS = 0.5
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -201,9 +207,211 @@ def validate_unix_socket_parent(path: Path | str | None) -> Path:
         target_info = None
     except OSError:
         raise ValueError(error) from None
-    if target_info is not None and not stat.S_ISSOCK(target_info.st_mode):
-        raise ValueError("Unix socket path already exists and is not a socket")
+    if target_info is not None:
+        if not stat.S_ISSOCK(target_info.st_mode):
+            raise ValueError("Unix socket path already exists and is not a socket")
+        if target_info.st_uid != os.geteuid():
+            raise ValueError("Unix socket path already exists and is not owned by caller")
     return socket_path
+
+
+def _open_verified_parent_dir(
+    parent: Path,
+    *,
+    expected_id: tuple[int, int] | None = None,
+) -> tuple[int, tuple[int, int]]:
+    """Open a caller-owned private parent directory without following symlinks."""
+    error = "Unix socket parent must be an existing caller-owned directory with no group or other permissions"
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(parent, flags)
+    except OSError:
+        raise ValueError(error) from None
+    try:
+        info = os.fstat(dir_fd)
+        parent_id = (info.st_dev, info.st_ino)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or (stat.S_IMODE(info.st_mode) & 0o077)
+            or (expected_id is not None and parent_id != expected_id)
+        ):
+            raise ValueError(error)
+        return dir_fd, parent_id
+    except Exception:
+        os.close(dir_fd)
+        raise
+
+
+def _unlink_verified_unix_socket(
+    socket_path: Path,
+    *,
+    parent_id: tuple[int, int],
+    socket_id: tuple[int, int],
+) -> bool:
+    """Unlink socket_path only if parent and target still match the exact owned socket inode."""
+    try:
+        dir_fd, _ = _open_verified_parent_dir(socket_path.parent, expected_id=parent_id)
+    except ValueError:
+        return False
+    try:
+        target_info = os.stat(socket_path.name, dir_fd=dir_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISSOCK(target_info.st_mode)
+            or target_info.st_uid != os.geteuid()
+            or (target_info.st_dev, target_info.st_ino) != socket_id
+        ):
+            return False
+        os.unlink(socket_path.name, dir_fd=dir_fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(dir_fd)
+
+
+def _is_stale_unix_socket(socket_path: Path) -> bool:
+    """Return True only when an existing Unix stream socket refuses connections (confirmed stale)."""
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(UNIX_SOCKET_PROBE_TIMEOUT_SECONDS)
+        probe.connect(os.fspath(socket_path))
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+    else:
+        return False
+    finally:
+        probe.close()
+
+
+class OwnedUnixSocket:
+    """Bound owner-only AF_UNIX listener with verified owned-inode cleanup."""
+
+    def __init__(
+        self,
+        path: Path,
+        sock: socket.socket,
+        *,
+        parent_id: tuple[int, int],
+        socket_id: tuple[int, int],
+    ) -> None:
+        self.path = path
+        self.socket = sock
+        self._parent_id = parent_id
+        self._socket_id: tuple[int, int] | None = socket_id
+
+    def cleanup(self) -> None:
+        try:
+            self.socket.close()
+        except OSError:
+            pass
+        socket_id = self._socket_id
+        if socket_id is not None:
+            self._socket_id = None
+            _unlink_verified_unix_socket(
+                self.path,
+                parent_id=self._parent_id,
+                socket_id=socket_id,
+            )
+
+
+@contextmanager
+def open_private_unix_socket(
+    path: Path | str,
+    *,
+    backlog: int = UNIX_SOCKET_BACKLOG,
+) -> Iterator[OwnedUnixSocket]:
+    """Bind an owner-only (0600) AF_UNIX listener without overwriting active sockets and clean it safely."""
+    socket_path = validate_unix_socket_parent(path)
+    dir_fd, parent_id = _open_verified_parent_dir(socket_path.parent)
+    os.close(dir_fd)
+
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    owned: OwnedUnixSocket | None = None
+    bound_socket_id: tuple[int, int] | None = None
+
+    def _bind_restricted() -> None:
+        old_umask = os.umask(0o177)
+        try:
+            listener.bind(os.fspath(socket_path))
+        finally:
+            os.umask(old_umask)
+
+    try:
+        try:
+            _bind_restricted()
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise ValueError(f"failed to bind Unix socket: {exc}") from None
+
+            stale_id: tuple[int, int] | None = None
+            check_fd, _ = _open_verified_parent_dir(socket_path.parent, expected_id=parent_id)
+            try:
+                try:
+                    existing = os.stat(socket_path.name, dir_fd=check_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    existing = None
+                if existing is not None:
+                    if not stat.S_ISSOCK(existing.st_mode):
+                        raise ValueError("Unix socket path already exists and is not a socket")
+                    if existing.st_uid != os.geteuid():
+                        raise ValueError("Unix socket path already exists and is not owned by caller")
+                    stale_id = (existing.st_dev, existing.st_ino)
+            finally:
+                os.close(check_fd)
+
+            if stale_id is not None:
+                if not _is_stale_unix_socket(socket_path):
+                    raise ValueError("Unix socket path is already active")
+                _unlink_verified_unix_socket(socket_path, parent_id=parent_id, socket_id=stale_id)
+
+            try:
+                _bind_restricted()
+            except OSError as retry_exc:
+                if retry_exc.errno == errno.EADDRINUSE:
+                    raise ValueError("Unix socket path is already active") from None
+                raise ValueError(f"failed to bind Unix socket: {retry_exc}") from None
+
+        verify_fd, _ = _open_verified_parent_dir(socket_path.parent, expected_id=parent_id)
+        try:
+            bound = os.stat(socket_path.name, dir_fd=verify_fd, follow_symlinks=False)
+            if not stat.S_ISSOCK(bound.st_mode) or bound.st_uid != os.geteuid():
+                raise ValueError("Unix socket path changed unexpectedly during bind")
+            bound_socket_id = (bound.st_dev, bound.st_ino)
+            if stat.S_IMODE(bound.st_mode) != UNIX_SOCKET_MODE:
+                os.chmod(socket_path, UNIX_SOCKET_MODE)
+                bound = os.stat(socket_path.name, dir_fd=verify_fd, follow_symlinks=False)
+                if (
+                    (bound.st_dev, bound.st_ino) != bound_socket_id
+                    or stat.S_IMODE(bound.st_mode) != UNIX_SOCKET_MODE
+                ):
+                    raise ValueError("Unix socket permissions could not be restricted to owner-only (0600)")
+        finally:
+            os.close(verify_fd)
+
+        try:
+            listener.listen(backlog)
+        except OSError as exc:
+            raise ValueError(f"failed to listen on Unix socket: {exc}") from None
+        owned = OwnedUnixSocket(
+            socket_path,
+            listener,
+            parent_id=parent_id,
+            socket_id=bound_socket_id,
+        )
+        yield owned
+    finally:
+        if owned is not None:
+            owned.cleanup()
+        else:
+            try:
+                listener.close()
+            except OSError:
+                pass
+            if bound_socket_id is not None:
+                _unlink_verified_unix_socket(socket_path, parent_id=parent_id, socket_id=bound_socket_id)
 
 
 class OwnerTokenVerifier:
@@ -455,9 +663,19 @@ def main(argv: list[str] | None = None) -> None:
     os.umask(0o077)
     config = uvicorn.Config(
         app,
-        uds=str(socket_path),
         proxy_headers=False,
         access_log=False,
         server_header=False,
     )
-    uvicorn.Server(config).run()
+    try:
+        with open_private_unix_socket(socket_path, backlog=config.backlog) as owned:
+            class _OwnedUnixSocketServer(uvicorn.Server):
+                async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+                    try:
+                        await super().shutdown(sockets=sockets)
+                    finally:
+                        owned.cleanup()
+
+            _OwnedUnixSocketServer(config).run(sockets=[owned.socket])
+    except ValueError as exc:
+        raise SystemExit(f"question-bank-mcp-owner: {exc}") from None
