@@ -108,6 +108,45 @@ The packaged `question-bank-mcp` executable speaks MCP over stdio. [OpenAI Secur
 
    The default `practice` view returns the stored question without its `answer` or `rubric`. Use `search-questions` first if you need to find an ID.
 
+### Owner-only OAuth self-hosting (opt-in)
+
+`question-bank-mcp` and `qb mcp` remain stdio-only servers with the same four read-only tools. If you want bearer-token authentication enforced by the server itself before any tool dispatch, install the optional `oauth` extra and run the opt-in `question-bank-mcp-owner` entry point over a private Unix socket (no TCP port is bound):
+
+1. Install the optional OAuth dependencies:
+
+   ```bash
+   cd /path/to/question-bank
+   uv sync --locked --extra oauth
+   ```
+
+   This installs `.venv/bin/question-bank-mcp-owner`. (`uv sync --locked --all-extras` also includes it.)
+
+2. Configure a dedicated OAuth client and resource in your OIDC/OAuth 2.0 identity provider, separate from any other self-hosted MCP server:
+
+   - **Client / application**: create a dedicated OAuth client for Question Bank rather than reusing a client from another project.
+   - **Audience / resource identifier**: register the exact external HTTPS tunnel URL (`<question-bank-resource-url>`) as a distinct API/resource audience so tokens minted for other servers are rejected.
+   - **Scope**: define and grant the dedicated read-only scope `question-bank:read`.
+   - **Owner identity**: record your fixed public HTTPS issuer URL (`<oauth-issuer-url>`) and your immutable owner subject claim (`<owner-subject>`, JWT `sub`). Email addresses and display names are never used for authorization.
+
+3. Create an owner-only (`0700`) socket parent directory and start `question-bank-mcp-owner` with an explicit `--bank-root` (it never falls back to ambient bank environment variables):
+
+   ```bash
+   install -d -m 700 /run/user/<uid>/question-bank-mcp
+
+   /path/to/question-bank/.venv/bin/question-bank-mcp-owner \
+     --issuer-url "<oauth-issuer-url>" \
+     --resource-url "<question-bank-resource-url>" \
+     --owner-sub "<owner-subject>" \
+     --bank-root /path/to/your/bank \
+     --unix-socket /run/user/<uid>/question-bank-mcp/mcp.sock
+   ```
+
+   By default, the verifier discovers the provider's JWKS from `<oauth-issuer-url>` and enforces that `jwks_uri` is a public HTTPS URL on the exact same origin as the issuer; you can also pin it explicitly with `--jwks-url "<same-origin-jwks-url>"`. The server refuses to bind if configuration is invalid or the socket parent is not a caller-owned `0700` directory.
+
+4. Point your Secure MCP Tunnel HTTP profile for `<tunnel-id>` at the Unix socket (`/run/user/<uid>/question-bank-mcp/mcp.sock`) targeting `http://localhost/mcp`, and configure the custom MCP server in ChatGPT with OAuth using the Question Bank client credentials and scope `question-bank:read`. Protected-resource metadata advertises `http://localhost/mcp` for tunnel rewriting, while the token verifier pins the external `<question-bank-resource-url>` audience (supporting both string and array `aud` claims), RS256 signatures with a non-empty `kid`, the fixed issuer, the exact `<owner-subject>`, token expiration, and the `question-bank:read` scope.
+
+   Keep OAuth client secrets, bearer tokens, and OpenAI runtime API keys out of source files, shell history, and logs. Token verification and JWKS fetches fail closed without echoing credentials in responses or diagnostics.
+
 ### Access and data boundaries
 
 - Associate the tunnel only with the intended Platform organization and ChatGPT workspace. Tunnel creation/editing requires Tunnels **Read + Manage**; running the client and selecting the tunnel require **Read + Use**. ChatGPT workspace permissions for custom MCP servers apply separately.
@@ -123,6 +162,7 @@ The packaged `question-bank-mcp` executable speaks MCP over stdio. [OpenAI Secur
 | `src/question_bank/` | Adapters, validation, provenance, quarantine, event journal |
 | `question-search` CLI | Local BM25 search, optional semantic search, index status |
 | MCP server (`question-bank-mcp`) | Exposes `search-questions`, `get-question`, `list-topics`, and `get-stats` over stdio |
+| Owner OAuth MCP (`question-bank-mcp-owner`) | Opt-in read-only Streamable HTTP MCP server over a private Unix socket with owner-only OAuth (`question-bank:read`) |
 | `integrations/` | Plugins and setup guides for Hermes Agent, Claude Code, and Codex |
 | `web/` | Optional local web UI for practice, search, stats, and topic frequency |
 | Tags registry | `docs/tags.md`: concept slugs with names and levels, checked at validation |

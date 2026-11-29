@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from mcp.server.auth.provider import TokenVerifier
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
@@ -319,8 +321,11 @@ def create_server(
     search_core: SearchCore | None = None,
     embedder: Embedder | None = None,
     lexical_search: LexicalSearch = lexical.search,
+    *,
+    auth: AuthSettings | None = None,
+    token_verifier: TokenVerifier | None = None,
 ) -> MCPServer:
-    """Create the stdio MCP server, optionally with paths/core functions for tests."""
+    """Create the read-only MCP server, optionally with paths/core functions or OAuth auth."""
     root = (bank_root or resolve_bank_root()).resolve()
     questions_dir = root / "questions"
     answer_log = answers_path or answers.answers_path(root)
@@ -329,6 +334,8 @@ def create_server(
         name="question-bank",
         title="Question Bank",
         description="Read-only retrieval, topic browsing, and stats over the question bank.",
+        auth=auth,
+        token_verifier=token_verifier,
     )
 
     @server.tool(
