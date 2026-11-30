@@ -1,9 +1,13 @@
-"""In-process MCP protocol tests for the read-only question-bank server."""
+"""MCP protocol tests for the read-only question-bank server."""
 
 import json
+import sys
+from pathlib import Path
 
 import pytest
+from mcp import ClientSession
 from mcp.client import Client
+from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from question_bank.mcp_server import create_server
 
@@ -254,3 +258,222 @@ async def test_get_stats_aggregates_tags_exams_and_weeks(fixture_bank, monkeypat
         {"week": "2024-W01", "total": 2, "correct": 1, "incorrect": 1, "accuracy": 0.5},
         {"week": "2024-W02", "total": 1, "correct": 0, "incorrect": 1, "accuracy": 0.0},
     ]
+
+
+@pytest.fixture
+def stdio_demo_bank(tmp_path):
+    questions = tmp_path / "questions"
+    questions.mkdir()
+    question = {
+        "id": "demo-2025-01",
+        "exam": "demo",
+        "year": 2025,
+        "status": "active",
+        "stem": "Which structure stores key-value pairs?",
+        "options": ["Hash table", "Stack"],
+        "answer": "A",
+        "rubric": "Select the hash table.",
+        "tags": ["data-structures"],
+    }
+    (questions / f"{question['id']}.json").write_text(json.dumps(question), encoding="utf-8")
+    return tmp_path, question
+
+
+def _stdio_server(root):
+    executable = Path(sys.executable).with_name("question-bank-mcp")
+    assert executable.is_file(), "question-bank-mcp must be installed in the test environment"
+    return StdioServerParameters(
+        command=str(executable),
+        env={"QUESTION_BANK_ROOT": str(root), "QUESTION_BANK_USER": "demo"},
+    )
+
+
+@pytest.mark.anyio
+async def test_stdio_discovery_marks_all_tools_read_only(stdio_demo_bank):
+    root, _ = stdio_demo_bank
+    async with stdio_client(_stdio_server(root)) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            tools = (await session.list_tools()).tools
+
+    assert {
+        tool.name: tool.annotations.read_only_hint if tool.annotations else None
+        for tool in tools
+    } == {
+        "search-questions": True,
+        "get-question": True,
+        "list-topics": True,
+        "get-stats": True,
+    }
+
+
+@pytest.mark.anyio
+async def test_stdio_question_uses_practice_view_by_default(stdio_demo_bank):
+    root, question = stdio_demo_bank
+    async with stdio_client(_stdio_server(root)) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            result = await session.call_tool("get-question", {"id": question["id"]})
+
+    practice = _tool_data(result)
+    assert practice == {key: value for key, value in question.items() if key not in {"answer", "rubric"}}
+    assert "answer" not in practice
+    assert "rubric" not in practice
+
+
+def _tool_error_text(result) -> str:
+    assert result.is_error is True
+    return " ".join(getattr(block, "text", "") for block in result.content)
+
+
+@pytest.mark.anyio
+async def test_search_questions_resolves_display_names_and_rejects_unknown_or_ambiguous_tags(tmp_path, monkeypatch):
+    monkeypatch.setattr("question_bank.mcp_server.config.OPENROUTER_API_KEY", "")
+    (tmp_path / "questions").mkdir()
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "tags.md").write_text(
+        "# Tags\n\n## Registry (seeded)\n\n"
+        "fundamentos-da-computacao | Fundamentos da Computação | area\n"
+        "padroes-de-desenvolvimento | Padroes De Desenvolvimento | subtopic\n"
+        "verificacao-validacao-e-teste | Verificacao Validacao E Teste | subtopic\n"
+        "grafos-a | Grafos | topic\n"
+        "grafos-b | Gráfos | subtopic\n",
+        encoding="utf-8",
+    )
+    q_patterns = {
+        "id": "poscomp-2024-10",
+        "exam": "poscomp",
+        "year": 2024,
+        "status": "active",
+        "stem": "Padrão de projeto Observer e desacoplamento em engenharia de software.",
+        "options": ["Observer", "Singleton"],
+        "answer": "A",
+        "tags": ["padroes-de-desenvolvimento"],
+    }
+    q_testing = {
+        "id": "poscomp-2024-11",
+        "exam": "poscomp",
+        "year": 2024,
+        "status": "active",
+        "stem": "Teste de caixa-branca e cobertura de ramos.",
+        "options": ["Cobertura", "Regressão"],
+        "answer": "A",
+        "tags": ["verificacao-validacao-e-teste"],
+    }
+    for question in (q_patterns, q_testing):
+        (tmp_path / "questions" / f"{question['id']}.json").write_text(json.dumps(question), encoding="utf-8")
+
+    server = create_server(tmp_path)
+    async with Client(server, mode="legacy") as client:
+        by_slug = _tool_data(
+            await client.call_tool(
+                "search-questions",
+                {"objective": "Design Patterns", "filters": {"tags": ["padroes-de-desenvolvimento"]}},
+            )
+        )
+        by_display = _tool_data(
+            await client.call_tool(
+                "search-questions",
+                {"objective": "Design Patterns", "filters": {"tags": ["Padroes De Desenvolvimento"]}},
+            )
+        )
+        by_accented_display = _tool_data(
+            await client.call_tool(
+                "search-questions",
+                {"objective": "Design Patterns", "filters": {"tags": ["Padrões de Desenvolvimento"]}},
+            )
+        )
+        by_both_accented = _tool_data(
+            await client.call_tool(
+                "search-questions",
+                {
+                    "objective": "software",
+                    "filters": {"tags": ["Padrões de Desenvolvimento", "Verificação Validação e Teste"]},
+                },
+            )
+        )
+        # Exact probe that previously returned [] silently.
+        unknown_err = await client.call_tool(
+            "search-questions",
+            {"objective": "Design Patterns", "filters": {"tags": ["Design Patterns", "Testes de Software"]}},
+        )
+        ambiguous_err = await client.call_tool(
+            "search-questions",
+            {"objective": "grafos", "filters": {"tags": ["Grafos"]}},
+        )
+
+    assert [item["id"] for item in by_slug] == [q_patterns["id"]]
+    assert by_display == by_slug
+    assert by_accented_display == by_slug
+    assert {item["id"] for item in by_both_accented} == {q_patterns["id"], q_testing["id"]}
+
+    unknown_text = _tool_error_text(unknown_err)
+    assert "Design Patterns" in unknown_text
+    assert "Testes de Software" in unknown_text
+    assert "list-topics" in unknown_text
+
+    ambiguous_text = _tool_error_text(ambiguous_err)
+    assert "Ambiguous" in ambiguous_text
+    assert "grafos-a" in ambiguous_text
+    assert "grafos-b" in ambiguous_text
+
+    # Semantic search core also receives canonical resolved slugs (deduplicated).
+    seen_tags: list[list[str] | None] = []
+
+    def capture_search(**kwargs):
+        seen_tags.append(kwargs["tags"])
+        return [{"id": q_patterns["id"]}]
+
+    semantic_server = create_server(tmp_path, search_core=capture_search, embedder=lambda _: [[1.0]])
+    async with Client(semantic_server, mode="legacy") as client:
+        _tool_data(
+            await client.call_tool(
+                "search-questions",
+                {
+                    "objective": "Design Patterns",
+                    "filters": {
+                        "tags": [
+                            "Padrões de Desenvolvimento",
+                            "padroes-de-desenvolvimento",
+                            "fundamentos da computacao",
+                        ]
+                    },
+                },
+            )
+        )
+    assert seen_tags == [["padroes-de-desenvolvimento", "fundamentos-da-computacao"]]
+
+
+@pytest.mark.anyio
+async def test_list_topics_matches_accent_and_case_insensitively_and_documents_unaccented_names(tmp_path):
+    (tmp_path / "questions").mkdir()
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "tags.md").write_text(
+        "# Tags\n\n## Registry (seeded)\n\n"
+        "fundamentos-da-computacao | Fundamentos da Computação | area\n"
+        "padroes-de-desenvolvimento | Padroes De Desenvolvimento | subtopic\n"
+        "reconhecimento-de-padroes | Reconhecimento De Padroes | subtopic\n"
+        "verificacao-validacao-e-teste | Verificacao Validacao E Teste | subtopic\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "questions" / "q1.json").write_text(
+        json.dumps({"id": "q1", "status": "active", "year": 2024, "tags": ["padroes-de-desenvolvimento"]}),
+        encoding="utf-8",
+    )
+
+    server = create_server(tmp_path)
+    async with Client(server, mode="legacy") as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        accented_probe = _tool_data(await client.call_tool("list-topics", {"query": "padrões"}))
+        unaccented_against_accented = _tool_data(await client.call_tool("list-topics", {"query": "computacao"}))
+        accented_verificacao = _tool_data(await client.call_tool("list-topics", {"query": "Verificação"}))
+        no_match = _tool_data(await client.call_tool("list-topics", {"query": "Design Patterns"}))
+
+    assert [t["slug"] for t in accented_probe["topics"]] == [
+        "padroes-de-desenvolvimento",
+        "reconhecimento-de-padroes",
+    ]
+    assert [t["slug"] for t in unaccented_against_accented["topics"]] == ["fundamentos-da-computacao"]
+    assert [t["slug"] for t in accented_verificacao["topics"]] == ["verificacao-validacao-e-teste"]
+    assert no_match == {"total": 0, "topics": []}
+    assert "unaccented" in (tools["list-topics"].description or "").lower()
