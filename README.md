@@ -106,7 +106,7 @@ The packaged `question-bank-mcp` executable speaks MCP over stdio. [OpenAI Secur
    {"id": "<question-id>"}
    ```
 
-   The default `practice` view returns the stored question without its `answer` or `rubric`. Use `search-questions` first if you need to find an ID.
+   The default `practice` view returns the stored question without its `answer` or `rubric`. Use `list-topics` (case- and accent-insensitive; most registry topic names are unaccented) and `search-questions` (whose `filters.tags` accepts registered slugs or display names) first if you need to find an ID.
 
 ### Owner-only OAuth self-hosting (opt-in)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import unicodedata
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import datetime
@@ -14,6 +15,7 @@ from typing import Any
 from mcp.server.auth.provider import TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from question_bank import answers
@@ -240,6 +242,99 @@ def _presentation_question(root: Path, question: dict[str, Any], view: str) -> d
     return presented
 
 
+def _normalize_text(text: str) -> str:
+    """Fold case, strip accents (NFKD), and collapse whitespace."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return " ".join(stripped.casefold().split())
+
+
+def _bank_question_tags(root: Path) -> set[str]:
+    """Return tag strings actually present on questions in the bank (with corrections)."""
+    questions_dir = root / "questions"
+    if not questions_dir.is_dir():
+        return set()
+    fixes = load_corrections(root)
+    tags: set[str] = set()
+    for path in sorted(questions_dir.glob("*.json")):
+        try:
+            question = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(question, dict):
+            continue
+        fix = fixes.get(str(question.get("id")))
+        if fix:
+            question = {**question, **fix}
+        for tag in question.get("tags") or []:
+            if isinstance(tag, str) and tag.strip():
+                tags.add(tag.strip())
+    return tags
+
+
+def _resolve_filter_tags(root: Path, raw_tags: list[str] | None) -> list[str] | None:
+    """Resolve tag slugs or display names (case/accent-insensitive) to canonical slugs."""
+    if not raw_tags:
+        return None
+
+    registry = _load_registry(root)
+    registered_slugs: set[str] = set()
+    slugs_by_norm_slug: dict[str, list[str]] = defaultdict(list)
+    slugs_by_norm_name: dict[str, list[str]] = defaultdict(list)
+    for slug, name, _ in registry:
+        registered_slugs.add(slug)
+        slugs_by_norm_slug[_normalize_text(slug)].append(slug)
+        slugs_by_norm_name[_normalize_text(name)].append(slug)
+
+    bank_tags_cache: set[str] | None = None
+    bank_tags_by_norm: dict[str, list[str]] | None = None
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    unknown: list[str] = []
+
+    for raw in raw_tags:
+        if raw in registered_slugs:
+            matches = [raw]
+        else:
+            norm = _normalize_text(raw)
+            matches = slugs_by_norm_slug.get(norm) or slugs_by_norm_name.get(norm) or []
+            if not matches:
+                if bank_tags_cache is None:
+                    bank_tags_cache = _bank_question_tags(root)
+                    bank_tags_by_norm = defaultdict(list)
+                    for tag in sorted(bank_tags_cache):
+                        bank_tags_by_norm[_normalize_text(tag)].append(tag)
+                if raw in bank_tags_cache:
+                    matches = [raw]
+                else:
+                    assert bank_tags_by_norm is not None
+                    matches = bank_tags_by_norm.get(norm, [])
+
+        if len(matches) > 1:
+            candidates = ", ".join(sorted(dict.fromkeys(matches)))
+            raise ToolError(
+                f"Ambiguous tag {raw!r} in filters.tags (matches: {candidates}). "
+                "Use an exact slug from list-topics."
+            )
+        if not matches:
+            unknown.append(raw)
+            continue
+        slug = matches[0]
+        if slug not in seen:
+            seen.add(slug)
+            resolved.append(slug)
+
+    if unknown:
+        formatted = ", ".join(repr(tag) for tag in unknown)
+        raise ToolError(
+            f"Unknown tag(s) in filters.tags: {formatted}. "
+            "Call list-topics to discover valid tag slugs or display names (most registry names are unaccented)."
+        )
+
+    return resolved
+
+
 def _load_registry(root: Path) -> list[tuple[str, str, str]]:
     """Return (slug, display name, level) rows from the bank or bundled docs/tags.md."""
     text = resolve_tags(root).read_text(encoding="utf-8")
@@ -297,7 +392,7 @@ def _list_topics(
                     if isinstance(year, int) and not isinstance(year, bool):
                         year_counts[tag][year] += 1
 
-    needle = query.strip().lower() if query else ""
+    needle = _normalize_text(query) if query else ""
     topics = [
         {
             "slug": slug,
@@ -309,7 +404,7 @@ def _list_topics(
             },
         }
         for slug, name, lvl in _load_registry(root)
-        if (not level or lvl == level) and needle in f"{slug} {name}".lower()
+        if (not level or lvl == level) and needle in _normalize_text(f"{slug} {name}")
     ]
     topics.sort(key=lambda item: (-item["active_questions"], item["slug"]))
     return {"total": len(topics), "topics": topics[:limit]}
@@ -340,7 +435,11 @@ def create_server(
 
     @server.tool(
         name="search-questions",
-        description="Return ranked questions that best match a student objective.",
+        description=(
+            "Return ranked questions that best match a student objective. "
+            "filters.tags accepts registered tag slugs or display names (case- and accent-insensitive); "
+            "call list-topics to discover valid tags."
+        ),
         annotations=ToolAnnotations(readOnlyHint=True),
     )
     def search_questions(objective: str, filters: dict[str, Any] = {}, limit: int = 10) -> list[dict[str, Any]]:
@@ -352,6 +451,7 @@ def create_server(
 
         query_text = objective.strip()
         tags, exam, year_range, status = _normalise_filters(filters)
+        tags = _resolve_filter_tags(root, tags)
         ranked: list[dict[str, Any]] | None = None
         if explicit_semantic:
             active_embedder = embedder or embed.embed
@@ -427,7 +527,10 @@ def create_server(
 
     @server.tool(
         name="list-topics",
-        description="List registered topic tags (slug, name, level) with active question counts and per-year frequency.",
+        description=(
+            "List registered topic tags (slug, name, level) with active question counts and per-year frequency. "
+            "Query matching is case- and accent-insensitive; most registry display names are unaccented."
+        ),
         annotations=ToolAnnotations(readOnlyHint=True),
     )
     def list_topics(
@@ -435,7 +538,7 @@ def create_server(
         level: str | None = None,
         limit: int = 40,
     ) -> dict[str, Any]:
-        """List registered topics with active counts and by_year breakdown."""
+        """List registered topics (most display names are unaccented) with active counts and by_year breakdown."""
         return _list_topics(root, query=query, level=level, limit=limit)
 
     @server.tool(
