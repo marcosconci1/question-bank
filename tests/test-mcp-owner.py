@@ -638,16 +638,26 @@ def test_open_private_unix_socket_permissions_active_stale_and_owned_cleanup():
             os.umask(previous_umask)
 
         # Confirmed stale socket (bound then closed without unlink) is safely replaced and cleaned up.
-        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        stale.bind(os.fspath(sock_path))
-        stale_info = os.lstat(sock_path)
-        stale.close()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+            stale.bind(os.fspath(sock_path))
         assert sock_path.exists()
-        with open_private_unix_socket(sock_path):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(1.0)
+            with pytest.raises(ConnectionRefusedError):
+                probe.connect(os.fspath(sock_path))
+        with open_private_unix_socket(sock_path) as rebound:
             fresh_info = os.lstat(sock_path)
             assert stat.S_ISSOCK(fresh_info.st_mode)
             assert stat.S_IMODE(fresh_info.st_mode) == UNIX_SOCKET_MODE
-            assert (fresh_info.st_dev, fresh_info.st_ino) != (stale_info.st_dev, stale_info.st_ino)
+            rebound.socket.settimeout(1.0)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(1.0)
+                client.connect(os.fspath(sock_path))
+                accepted, _ = rebound.socket.accept()
+                with accepted:
+                    accepted.settimeout(1.0)
+                    client.sendall(b"ok")
+                    assert accepted.recv(2) == b"ok"
         assert not sock_path.exists()
 
         # Shutdown cleanup must never unlink a different inode that replaced our socket path.
