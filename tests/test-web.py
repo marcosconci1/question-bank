@@ -278,6 +278,23 @@ function findButtonByText(root, label) {
   return null;
 }
 
+function findLinkByText(root, label) {
+  if (root.tagName === 'A' && root.textContent.includes(label)) return root;
+  for (const ch of root.children || []) {
+    const hit = findLinkByText(ch, label);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function collectByClass(root, className, acc = []) {
+  if (root.classList && root.classList.contains(className)) acc.push(root);
+  for (const ch of root.children || []) {
+    collectByClass(ch, className, acc);
+  }
+  return acc;
+}
+
 function findByAttr(root, attr, value) {
   if (root.getAttribute && root.getAttribute(attr) === value) return root;
   for (const ch of root.children || []) {
@@ -333,6 +350,8 @@ function dispatchWindowKey(key) {
 
   let practiceAppText = null;
   let practiceHasTextarea = null;
+  let feedbackAppText = null;
+  let readOnlyView = null;
 
   if (cfg.action === 'start_practice') {
     if (cfg.selectExam) {
@@ -365,6 +384,34 @@ function dispatchWindowKey(key) {
         await settle();
       }
     }
+
+    feedbackAppText = appEl.textContent;
+
+    if (cfg.openWrongReview) {
+      const nextBtn = findButtonByText(appEl, 'Next');
+      if (nextBtn && !nextBtn.disabled) {
+        await nextBtn.click();
+        await settle();
+      }
+      const reviewLink = findLinkByText(appEl, cfg.openWrongReview);
+      if (reviewLink) {
+        await reviewLink.click();
+        await settle();
+      }
+      readOnlyView = {
+        appText: appEl.textContent,
+        hasTextarea: hasTag(appEl, 'TEXTAREA'),
+        hasShowAnswerLink: Boolean(findLinkByText(appEl, 'Show answer')),
+        optionRows: collectByClass(appEl, 'option-row').map(row => {
+          const letterEl = collectByClass(row, 'option-letter')[0];
+          return {
+            dataLetter: row.getAttribute('data-letter'),
+            letterText: letterEl ? letterEl.textContent : '',
+            text: row.textContent,
+          };
+        }),
+      };
+    }
   } else if (cfg.navigateHash) {
     windowObj.location.hash = cfg.navigateHash;
     await settle();
@@ -383,6 +430,8 @@ function dispatchWindowKey(key) {
     appText: appEl.textContent,
     practiceAppText,
     practiceHasTextarea,
+    feedbackAppText,
+    readOnlyView,
     searchExamOptions: searchExamEl
       ? searchExamEl.children.map(o => ({ value: o.value, text: o.textContent }))
       : null,
@@ -480,6 +529,7 @@ def _run_app_js(
     select_exam: str | None = None,
     answer_letter: str | None = None,
     answer_via_key: str | None = None,
+    open_wrong_review: str | None = None,
     fail_get_users: bool = False,
     fail_post_users: bool = False,
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
@@ -498,6 +548,7 @@ def _run_app_js(
             "selectExam": select_exam,
             "answerLetter": answer_letter,
             "answerViaKey": answer_via_key,
+            "openWrongReview": open_wrong_review,
         }
         proc = subprocess.run(
             [node, "-e", _NODE_HARNESS, json.dumps(cfg)],
@@ -1117,17 +1168,31 @@ def test_web_ui_renders_and_submits_ce_question_as_certo_errado(web_bank, monkey
     assert recorded[0]["given_answer"] == "C"
     assert recorded[0]["is_correct"] is True
 
-    # Keyboard shortcut 'E' + Submit records wrong answer and shows readable CE label
+    # Keyboard shortcut 'E' + Submit records wrong answer, shows readable CE label,
+    # and session summary review link opens renderQuestionReadOnly() for the CE question
     ui_wrong, reqs_wrong = _run_app_js(
         app,
         initial_storage={"qb_user": "default"},
         action="start_practice",
         select_exam="pf",
         answer_via_key="E",
+        open_wrong_review=ce_q["id"],
     )
     assert all(r["status"] < 400 for r in reqs_wrong), reqs_wrong
-    assert "Certo (C)" in ui_wrong["appText"]
-    assert "Errado (E)" in ui_wrong["appText"]
+    assert "Certo (C)" in ui_wrong["feedbackAppText"]
+    assert "Errado (E)" in ui_wrong["feedbackAppText"]
+
+    readonly = ui_wrong["readOnlyView"]
+    assert readonly is not None
+    assert stem_text in readonly["appText"]
+    assert readonly["optionRows"] == [
+        {"dataLetter": "C", "letterText": "C", "text": "C Certo"},
+        {"dataLetter": "E", "letterText": "E", "text": "E Errado"},
+    ]
+    assert readonly["hasShowAnswerLink"] is True
+    assert "Show answer" in readonly["appText"]
+    assert "Reveal rubric" not in readonly["appText"]
+    assert readonly["hasTextarea"] is False
 
     # Search screen dynamically populates #search-exam with active exams including PF
     ui_search, _ = _run_app_js(

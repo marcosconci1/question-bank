@@ -72,6 +72,11 @@ for name in expected:
     assert load_profile(name).name == name
 assert load_profile("poscomp.toml").name == "poscomp"
 
+cebraspe = load_profile("cebraspe")
+assert cebraspe.kind == "pdf-board"
+assert cebraspe.exam == "cebraspe"
+assert cebraspe.options == {"board": "cebraspe", "answer_key_kind": "final"}
+
 profile = load_profile("poscomp")
 with TemporaryDirectory() as directory:
     root = Path(directory)

@@ -37,6 +37,16 @@ def test_builtin_toml_profiles_load_cleanly():
         if profile.kind == "pdf-board":
             assert profile.options == {"board": profile.exam, "answer_key_kind": "final"}
 
+    cebraspe_example = load_profile("cebraspe", profiles_dir=EXAMPLES_DIR)
+    assert cebraspe_example.kind == "pdf-board"
+    assert cebraspe_example.exam == "cebraspe"
+    assert cebraspe_example.options == {"board": "cebraspe", "answer_key_kind": "final"}
+
+    cebraspe_builtin = load_profile("cebraspe")
+    assert cebraspe_builtin.kind == "pdf-board"
+    assert cebraspe_builtin.exam == "cebraspe"
+    assert cebraspe_builtin.options == {"board": "cebraspe", "answer_key_kind": "final"}
+
 
 def test_qb_import_json_and_jsonl_with_dedupe_and_rejects(tmp_path, monkeypatch, capsys):
     bank = tmp_path / "bank"
