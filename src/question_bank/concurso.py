@@ -674,11 +674,37 @@ def _check_ce_quarantine(
 
 _CEBRASPE_ITEM_START_RE = re.compile(r"^(\d{1,3})(?:\s+(.*))?$")
 _CEBRASPE_SENTENCE_END_CHARS = (".", "?", "!", ":", ";", '"', "'", "”", "’")
+_CEBRASPE_ITEM_INTRO_RE = re.compile(
+    r"(?:"
+    r"\bseguintes?\s+(?:comandos?|instruc\w*|codigos?|trechos?|express\w*|linhas?|chamadas?|resultados?)\b"
+    r"|\b(?:comandos?|instruc\w*|codigos?|trechos?|express\w*|linhas?|chamadas?|resultados?)\s+(?:\w+\s+){0,2}a\s+seguir\b"
+    r"|\b(?:resultado\s+)?a\s+seguir\s*[.:]?$"
+    r")"
+)
+_CEBRASPE_ITEM_FOLLOWUP_RE = re.compile(
+    r"^(?:"
+    r"ess[ea]s?\s+(?:comandos?|instruc\w*|codigos?|trechos?|express\w*|linhas?|chamadas?|resultados?|operac\w*)"
+    r"|ness[ea]\s+(?:caso|contexto|cenario)"
+    r"|apos\s+a\s+execucao"
+    r"|com\s+a\s+execucao"
+    r"|ao\s+executar"
+    r")\b"
+)
 
 
 def _format_cebraspe_paragraphs(paras: list[list[str]]) -> str:
     parts = [normalize_whitespace(" ".join(p)) for p in paras]
-    return "\n\n".join(p for p in parts if p)
+    parts = [p for p in parts if p]
+    if not parts:
+        return ""
+    merged: list[str] = [parts[0]]
+    for part in parts[1:]:
+        prev = merged[-1]
+        if prev and not prev.endswith((".", "?", "!", ":", ";")) and part[0].islower():
+            merged[-1] = f"{prev} {part}"
+        else:
+            merged.append(part)
+    return "\n\n".join(merged)
 
 
 def _split_cebraspe_questions(pages: list[str]) -> list[ParsedCandidate]:
@@ -737,12 +763,37 @@ def _split_cebraspe_questions(pages: list[str]) -> list[ParsedCandidate]:
         else:
             # Advance past incomplete sentence continuations of item K
             split_idx = 1
+            last_sent_start = 0
             while split_idx < trig_idx:
                 prev_text = " ".join(paras[split_idx - 1]).strip()
                 if prev_text and not prev_text.endswith(_CEBRASPE_SENTENCE_END_CHARS):
                     split_idx += 1
                 else:
                     break
+
+            # Keep snippet/output + follow-up result paragraphs attached to item K
+            # when item K introduces following code/commands/output before a command block.
+            while split_idx < trig_idx:
+                last_sent = " ".join(ln for p in paras[last_sent_start:split_idx] for ln in p).strip()
+                if not _CEBRASPE_ITEM_INTRO_RE.search(fold_accents(last_sent)):
+                    break
+                # Attach the introduced snippet/output paragraph
+                split_idx += 1
+                if split_idx >= trig_idx:
+                    break
+                # If followed by a follow-up sentence referencing the snippet
+                # (e.g. "Esses comandos...", "Essa chamada...", "Nesse caso..."), attach it too.
+                next_text = " ".join(paras[split_idx]).strip()
+                if not _CEBRASPE_ITEM_FOLLOWUP_RE.search(fold_accents(next_text)):
+                    break
+                last_sent_start = split_idx
+                split_idx += 1
+                while split_idx < trig_idx:
+                    prev_text = " ".join(paras[split_idx - 1]).strip()
+                    if prev_text and not prev_text.endswith(_CEBRASPE_SENTENCE_END_CHARS):
+                        split_idx += 1
+                    else:
+                        break
 
             trig_text = " ".join(paras[trig_idx]).strip()
             cmd_start = trig_idx

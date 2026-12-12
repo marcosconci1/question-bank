@@ -700,4 +700,63 @@ def test_cebraspe_gabarito_parsing_with_annulments_and_zero_padding(tmp_path: Pa
     assert matched_c1 == {1: "E", 2: "C", 3: ANNULLED}
 
 
+def test_cebraspe_code_output_item_before_backref_command_and_wrapped_cmd() -> None:
+    pages = [
+        (
+            "Com relação à programação Python e R, julgue os itens que\n"
+            "\n"
+            "se seguem.\n"
+            "\n"
+            "44 Considere os seguintes comandos na programação em Python.\n"
+            "\n"
+            'a = " Hello, World! "\n'
+            "print(a.strip())\n"
+            "\n"
+            "Esses comandos, quando executados, apresentarão o resultado\n"
+            "\n"
+            "a seguir.\n"
+            "\n"
+            "a[0]=Hello,\n"
+            "a[1]=World!\n"
+            "\n"
+            "Os indivíduos S1, S2, S3 e S4, suspeitos da prática de um ilícito penal, foram interrogados isoladamente.\n"
+            "\n"
+            "A partir dessa situação, julgue os itens a seguir.\n"
+            "\n"
+            "45 Se S4 disser que S1, S2 e S3 mentiram, então apenas ele e S2 mentiram.\n"
+            "\n"
+            "Acerca de segurança da informação, bancos de dados e\n"
+            "\n"
+            "aprendizado de máquina, julgue os próximos itens.\n"
+            "\n"
+            "46 O controle de acesso baseado em papéis atribui permissões a perfis funcionais.\n"
+        )
+    ]
+
+    cands = split_questions_from_pages(pages, "cebraspe")
+    assert [c.number for c in cands] == [44, 45, 46]
+
+    c44, c45, c46 = cands
+    assert c44.command == "Com relação à programação Python e R, julgue os itens que se seguem."
+    assert 'a = " Hello, World! " print(a.strip())' in c44.stem
+    assert "apresentarão o resultado a seguir. a[0]=Hello, a[1]=World!" in c44.stem
+    assert c44.round_trip_ok is True
+    assert c44.quarantine_reason is None
+
+    assert c45.command == (
+        "Os indivíduos S1, S2, S3 e S4, suspeitos da prática de um ilícito penal, foram interrogados isoladamente.\n\n"
+        "A partir dessa situação, julgue os itens a seguir."
+    )
+    assert "Hello, World" not in c45.command
+    assert "a[0]=Hello" not in c45.command
+    assert c45.round_trip_ok is True
+
+    assert c46.command == (
+        "Acerca de segurança da informação, bancos de dados e aprendizado de máquina, julgue os próximos itens."
+    )
+    assert "\n\n" not in c46.command
+    assert c46.round_trip_ok is True
+
+
+
 
