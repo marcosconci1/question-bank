@@ -446,3 +446,258 @@ def test_validator_accepts_active_and_suspended_concurso_records(tmp_path: Path)
     assert res_susp.warnings == []
 
 
+def test_cebraspe_two_column_split_commands_and_noise_stripping(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "cebraspe-two-col.pdf"
+    doc = pymupdf.open()
+
+    # Page 1: full-width header + page-1 instruction bullets + two columns
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_textbox(
+        pymupdf.Rect(28, 20, 567, 42),
+        "CEBRASPE – PF – Edital: 2025",
+        fontsize=9,
+        fontname="helv",
+    )
+    p1.insert_textbox(
+        pymupdf.Rect(28, 48, 567, 110),
+        (
+            "•\n"
+            "Cada um dos itens das provas objetivas está vinculado ao comando que imediatamente o antecede.\n"
+            "•\n"
+            "Eventuais espaços livres — identificados ou não pela expressão “Espaço livre” — poderão ser utilizados para rascunho."
+        ),
+        fontsize=8,
+        fontname="helv",
+    )
+    p1.insert_textbox(
+        pymupdf.Rect(180, 125, 420, 145),
+        "-- CONHECIMENTOS ESPECÍFICOS –",
+        fontsize=9,
+        fontname="helv",
+    )
+    # Left column: command 1 + items 51 and 52 + Espaço livre + aggregator watermark
+    p1.insert_textbox(
+        pymupdf.Rect(28, 160, 290, 210),
+        "Julgue os itens a seguir, a respeito de organização de computadores e sistemas operacionais.",
+        fontsize=9,
+        fontname="helv",
+    )
+    p1.insert_textbox(
+        pymupdf.Rect(28, 220, 290, 290),
+        "51 Na paravirtualização, o sistema operacional convidado é modificado para chamar diretamente o hipervisor.",
+        fontsize=9,
+        fontname="helv",
+    )
+    p1.insert_textbox(
+        pymupdf.Rect(28, 300, 290, 360),
+        "52 A memória flash é volátil e perde todo o conteúdo armazenado quando a alimentação elétrica é interrompida.",
+        fontsize=9,
+        fontname="helv",
+    )
+    p1.insert_textbox(
+        pymupdf.Rect(28, 400, 290, 425),
+        "Espaço livre",
+        fontsize=9,
+        fontname="helv",
+    )
+    p1.insert_textbox(
+        pymupdf.Rect(180, 810, 400, 832),
+        "www.pciconcursos.com.br",
+        fontsize=8,
+        fontname="helv",
+    )
+    # Right column: embedded pseudocode with line numbers 1..5 + command 2 + items 53 and 54
+    p1.insert_textbox(
+        pymupdf.Rect(305, 160, 567, 250),
+        (
+            "1 inteiro soma(inteiro n)\n"
+            "2 inteiro total <- 0;\n"
+            "3 para i de 1 até n faça\n"
+            "4 total <- total + i;\n"
+            "5 retorne total;"
+        ),
+        fontsize=9,
+        fontname="helv",
+    )
+    p1.insert_textbox(
+        pymupdf.Rect(305, 260, 567, 305),
+        "Tendo como referência o algoritmo precedente, julgue os próximos itens.",
+        fontsize=9,
+        fontname="helv",
+    )
+    p1.insert_textbox(
+        pymupdf.Rect(305, 315, 567, 380),
+        "53 O algoritmo apresentado tem complexidade assintótica linear O(n) no tamanho da entrada.",
+        fontsize=9,
+        fontname="helv",
+    )
+    p1.insert_textbox(
+        pymupdf.Rect(305, 390, 567, 460),
+        "54 Conforme a figura a seguir, o fluxo de execução do laço executa exatamente n iterações válidas.",
+        fontsize=9,
+        fontname="helv",
+    )
+
+    # Page 2: PROVA DISCURSIVA (must be skipped)
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_textbox(
+        pymupdf.Rect(28, 20, 567, 42),
+        "||408_DGP_PF_DISC004_01||\nCESPE | CEBRASPE – DGP/PF – Aplicação: 2025",
+        fontsize=9,
+        fontname="helv",
+    )
+    p2.insert_textbox(
+        pymupdf.Rect(200, 60, 400, 85),
+        "PROVA DISCURSIVA",
+        fontsize=10,
+        fontname="helv",
+    )
+    p2.insert_textbox(
+        pymupdf.Rect(28, 100, 567, 220),
+        "Redija um texto dissertativo acerca de computação forense.",
+        fontsize=9,
+        fontname="helv",
+    )
+
+    # Page 3: standalone RASCUNHO (must be skipped)
+    p3 = doc.new_page(width=595, height=842)
+    p3.insert_textbox(
+        pymupdf.Rect(480, 45, 567, 70),
+        "RASCUNHO",
+        fontsize=10,
+        fontname="helv",
+    )
+    p3.insert_textbox(
+        pymupdf.Rect(28, 80, 80, 200),
+        "1\n2\n3\n4\n5",
+        fontsize=9,
+        fontname="helv",
+    )
+
+    doc.save(str(pdf_path))
+    doc.close()
+
+    cands = extract_questions_from_pdf(pdf_path, "cebraspe")
+    assert [c.number for c in cands] == [51, 52, 53, 54]
+
+    for c in cands:
+        assert c.banca == "cebraspe"
+        assert c.question_type == "ce"
+        assert c.options == []
+        assert c.gabarito_number == c.number
+        assert "CEBRASPE" not in c.stem
+        assert "pciconcursos" not in c.stem
+        assert "Espaço livre" not in c.stem
+        assert "PROVA DISCURSIVA" not in c.stem
+        assert "RASCUNHO" not in c.stem
+        assert "Cada um dos itens" not in c.command
+
+    # Command pairing: 51-52 share command 1; 53-54 share pseudocode + command 2
+    assert "organização de computadores" in cands[0].command
+    assert cands[0].command == cands[1].command
+    assert "1 inteiro soma(inteiro n)" in cands[2].command
+    assert "algoritmo precedente" in cands[2].command
+    assert cands[2].command == cands[3].command
+
+    # Round-trip & quarantine gates
+    for c in cands[:3]:
+        assert c.round_trip_ok is True
+        assert c.quarantine_reason is None
+        assert verify_round_trip(c.stem, [], c.raw_span, question_type="ce") is True
+
+    assert cands[3].quarantine_reason == "needs_visual_asset"
+    assert verify_round_trip(cands[0].stem, [], "corrupted span", question_type="ce") is False
+
+    # Plain single-newline synthetic page without blank lines
+    plain_pages = [
+        (
+            "CEBRASPE – PF – Edital: 2025\n"
+            "Julgue os itens a seguir, a respeito de redes de computadores.\n"
+            "1 O protocolo TCP provê entrega confiável e orientada a conexão.\n"
+            "Julgue os próximos itens, acerca de banco de dados relacionais.\n"
+            "2 Uma chave primária não admite valores nulos em uma relação.\n"
+        )
+    ]
+    plain_cands = split_questions_from_pages(plain_pages, "cebraspe")
+    assert [c.number for c in plain_cands] == [1, 2]
+    assert "redes de computadores" in plain_cands[0].command
+    assert "banco de dados relacionais" in plain_cands[1].command
+
+
+def test_cebraspe_gabarito_parsing_with_annulments_and_zero_padding(tmp_path: Path) -> None:
+    # Vertical PyMuPDF-style layout with 0 padding and X annulment
+    vertical_pages = [
+        (
+            "POLÍCIA FEDERAL\n"
+            "EDITAL Nº 1 – PF – POLICIAL, DE 20 DE MAIO DE 2025\n"
+            "Aplicação: 27/07/2025\n"
+            "51\n52\n53\n54\n55\n56\n57\n58\n59\n60\n"
+            "0\n0\n0\n0\n"
+            "C\nE\nC\nX\nE\nC\nE\nX\nC\nE\n"
+            "0\n0\n0\n0\n"
+            "Item\nGabarito\n"
+            "GABARITOS OFICIAIS DEFINITIVOS\n"
+            "Obs.: ( X ) item anulado.\n"
+            "Cargo 4: PERITO CRIMINAL FEDERAL – ÁREA 3: INFORMÁTICA FORENSE\n"
+        )
+    ]
+    vert_secs = parse_gabarito_text(vertical_pages, "cebraspe")
+    assert len(vert_secs) == 1
+    matched_vert = match_gabarito_section(
+        vert_secs,
+        "cebraspe",
+        "Perito Criminal Federal - Área 3",
+        "cargo-4",
+    )
+    assert matched_vert is not None
+    assert len(matched_vert) == 10
+    assert 0 not in matched_vert
+    assert matched_vert[51] == "C"
+    assert matched_vert[52] == "E"
+    assert matched_vert[54] == ANNULLED
+    assert matched_vert[58] == ANNULLED
+    assert matched_vert[60] == "E"
+
+    # Also verify via parse_gabarito_pdf on a synthetic PDF
+    gab_pdf = _make_pdf(tmp_path, "cebraspe-gab-vertical.pdf", vertical_pages)
+    pdf_secs = parse_gabarito_pdf(gab_pdf, "cebraspe")
+    matched_pdf = match_gabarito_section(
+        pdf_secs,
+        "cebraspe",
+        "Perito Criminal Federal - Área 3",
+        "cargo-4",
+    )
+    assert matched_pdf == matched_vert
+
+    # Horizontal Item / Gabarito layout with two sections and 0 padding
+    horizontal_pages = [
+        (
+            "GABARITOS OFICIAIS DEFINITIVOS\n"
+            "Cargo 1: DELEGADO DE POLÍCIA FEDERAL\n"
+            "Item 1 2 3 0 0\n"
+            "Gabarito E C X 0 0\n"
+            "Cargo 4: PERITO CRIMINAL FEDERAL – ÁREA 3\n"
+            "Item 51 52 53 54 0\n"
+            "Gabarito C X E * 0\n"
+            "Obs.: ( X ) item anulado.\n"
+        )
+    ]
+    horiz_secs = parse_gabarito_text(horizontal_pages, "cebraspe")
+    assert len(horiz_secs) == 2
+    matched_c4 = match_gabarito_section(
+        horiz_secs,
+        "cebraspe",
+        "Perito Criminal Federal - Área 3",
+        "cargo-4",
+    )
+    assert matched_c4 == {51: "C", 52: ANNULLED, 53: "E", 54: ANNULLED}
+    matched_c1 = match_gabarito_section(
+        horiz_secs,
+        "cebraspe",
+        "Delegado de Polícia Federal",
+        "cargo-1",
+    )
+    assert matched_c1 == {1: "E", 2: "C", 3: ANNULLED}
+
+
+

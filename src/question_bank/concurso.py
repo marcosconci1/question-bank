@@ -1,10 +1,11 @@
 """Pure functions for Brazilian public-sector IT exam (concurso) PDF ingestion.
 
-Supports four exam boards (bancas):
+Supports five exam boards (bancas):
 - ``fgv`` (Fundação Getulio Vargas)
 - ``iades`` (Instituto Americano de Desenvolvimento)
 - ``cesgranrio`` (Fundação Cesgranrio)
 - ``fcpc`` (Fundação Cearense de Pesquisa e Cultura)
+- ``cebraspe`` (CESPE / CEBRASPE — Certo/Errado)
 
 All functions in this module are pure and offline (no network calls).
 """
@@ -28,7 +29,7 @@ def _require_pymupdf():
     return pymupdf
 
 ANNULLED = "ANNULLED"
-VALID_BANCAS = ("fgv", "iades", "cesgranrio", "fcpc")
+VALID_BANCAS = ("fgv", "iades", "cesgranrio", "fcpc", "cebraspe")
 PDF_OPERATOR_PATTERNS = (
     re.compile(r"/F\d+\s+\d+(?:\.\d+)?\s+Tf\b"),
     re.compile(r"\bBT\b[\s\S]{0,80}\bET\b"),
@@ -50,6 +51,8 @@ class ParsedCandidate:
     gabarito_number: int | None = None
     round_trip_ok: bool = True
     quarantine_reason: str | None = None
+    question_type: str = "mc"
+    command: str = ""
 
 
 @dataclass(frozen=True)
@@ -91,8 +94,18 @@ def normalize_for_round_trip(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def verify_round_trip(stem: str, options: list[str], raw_span: str) -> bool:
+def verify_round_trip(
+    stem: str,
+    options: list[str],
+    raw_span: str,
+    *,
+    question_type: str = "mc",
+) -> bool:
     """Return True if re-rendered JSON text equals PDF span after whitespace normalization."""
+    if question_type == "ce":
+        if not stem or not raw_span:
+            return False
+        return normalize_for_round_trip(stem) == normalize_for_round_trip(raw_span)
     if not stem or not options or not raw_span:
         return False
     rendered = f"{stem} " + " ".join(options)
@@ -144,6 +157,46 @@ _CESGRANRIO_SECTION_HEADERS = {
 }
 
 
+_CEBRASPE_CMD_TRIGGER_RE = re.compile(
+    r"\b(?:"
+    r"julgue\s+os?\s+(?:itens|proximos|seguintes|subsequentes|subsecutivos|item)"
+    r"|assertiva\s+a\s+ser\s+julgada"
+    r"|nessa\s+situacao\s+hipotetica"
+    r")\b"
+)
+
+_CEBRASPE_CMD_BACKREF_RE = re.compile(
+    r"\b(?:"
+    r"precedente"
+    r"|apresentad[oa]s?"
+    r"|dessas?\s+informac\w*"
+    r"|destas?\s+informac\w*"
+    r"|nessa\s+situacao"
+    r"|essa\s+situacao"
+    r"|dessa\s+situacao"
+    r"|a\s+situacao\s+hipotetica"
+    r"|do\s+texto"
+    r"|ao\s+texto"
+    r"|no\s+texto"
+    r"|o\s+texto"
+    r"|o\s+algoritmo"
+    r"|do\s+algoritmo"
+    r"|o\s+codigo"
+    r"|do\s+codigo"
+    r"|a\s+figura"
+    r"|na\s+figura"
+    r"|o\s+diagrama"
+    r"|no\s+diagrama"
+    r"|o\s+grafo"
+    r"|ao\s+grafo"
+    r"|acima"
+    r"|anterior"
+    r")\b"
+)
+
+_CEBRASPE_END_OF_TEXT_SEQ = ("!", "f", "i", "m", "d", "o", "t", "e", "x", "t", "o", "!")
+
+
 def is_cover_or_non_question_page(page_text: str, banca: str, page_index: int) -> bool:
     """Detect cover, instruction, essay (redação), or draft (rascunho) pages."""
     banca = banca.lower()
@@ -186,6 +239,15 @@ def is_cover_or_non_question_page(page_text: str, banca: str, page_index: int) -
                     "rascunho",
                 )
             ):
+                return True
+    if banca == "cebraspe":
+        # Page 1 of CEBRASPE booklets has objective items below instruction bullets; do not skip page 0.
+        lines = [ln.strip() for ln in page_text.splitlines() if ln.strip()]
+        folded_lines = [fold_accents(ln) for ln in lines]
+        if any(ln == "prova discursiva" or ln.startswith("prova discursiva") for ln in folded_lines):
+            return True
+        if any(ln == "rascunho" or ln.startswith("rascunho ") for ln in folded_lines):
+            if not _CEBRASPE_CMD_TRIGGER_RE.search(folded):
                 return True
     return False
 
@@ -379,6 +441,100 @@ def strip_page_noise(page_text: str, banca: str) -> str:
             ):
                 continue
             cleaned_lines.append(s)
+
+    elif banca == "cebraspe":
+        in_instruction_bullet = False
+        idx = 0
+        total_lines = len(raw_lines)
+        while idx < total_lines:
+            s = raw_lines[idx].strip()
+            if not s:
+                in_instruction_bullet = False
+                if cleaned_lines and cleaned_lines[-1] != "":
+                    cleaned_lines.append("")
+                idx += 1
+                continue
+
+            # Strip vertical "!FimDoTexto!" marker sequence (12 standalone single-char lines)
+            if (
+                s == "!"
+                and idx + len(_CEBRASPE_END_OF_TEXT_SEQ) <= total_lines
+                and tuple(raw_lines[idx + k].strip().lower() for k in range(len(_CEBRASPE_END_OF_TEXT_SEQ)))
+                == _CEBRASPE_END_OF_TEXT_SEQ
+            ):
+                idx += len(_CEBRASPE_END_OF_TEXT_SEQ)
+                continue
+
+            folded = fold_accents(s)
+            stripped_dashes = re.sub(r"^[\s\-–—]+|[\s\-–—]+$", "", folded)
+
+            # Section headers and Espaço livre (also terminate instruction bullets)
+            if stripped_dashes in (
+                "provas objetivas",
+                "conhecimentos basicos",
+                "conhecimentos especificos",
+                "espaco livre",
+            ):
+                in_instruction_bullet = False
+                idx += 1
+                continue
+
+            # Standalone bullet character on page 1 instructions
+            if s in ("•", "●"):
+                idx += 1
+                continue
+
+            # Page-1 instruction bullets
+            if any(
+                folded.startswith(prefix)
+                for prefix in (
+                    "cada um dos itens da",
+                    "nos itens que avaliarem conhecimentos",
+                    "no(s) item(ns) constituido(s)",
+                    "eventuais espacos livres",
+                )
+            ):
+                in_instruction_bullet = True
+                idx += 1
+                continue
+
+            if in_instruction_bullet:
+                # Break out if a real passage or command begins without a blank line
+                if folded.startswith("texto ") or (
+                    re.match(
+                        r"^(?:julgue\s+os\s+|a\s+respeito|acerca|com\s+base|no\s+que\s+se\s+refere|considerando|em\s+relacao|em\s+cada\s+um)\b",
+                        folded,
+                    )
+                    and _CEBRASPE_CMD_TRIGGER_RE.search(folded)
+                ):
+                    in_instruction_bullet = False
+                else:
+                    idx += 1
+                    continue
+
+            # Repeating headers, barcodes, and aggregator watermarks
+            if re.match(r"^(?:cespe\s*\|\s*)?cebraspe\b", folded):
+                idx += 1
+                continue
+            if re.match(r"^cespe\s*[-–—|]", folded):
+                idx += 1
+                continue
+            if folded.startswith("matriz_"):
+                idx += 1
+                continue
+            if re.match(r"^\|\|.*\|\|$", s):
+                idx += 1
+                continue
+            if any(wm in folded for wm in ("pciconcursos", "qconcursos", "tecconcursos")):
+                idx += 1
+                continue
+
+            cleaned_lines.append(s)
+            idx += 1
+
+        while cleaned_lines and cleaned_lines[-1] == "":
+            cleaned_lines.pop()
+
     else:
         raise ValueError(f"Unsupported banca: {banca!r}")
 
@@ -391,12 +547,13 @@ def strip_page_noise(page_text: str, banca: str) -> str:
 
 _VISUAL_DEPENDENCY_RE = re.compile(
     r"\b("
-    r"figura\s+(a\s+seguir|abaixo|acima|\d+)"
-    r"|imagem\s+(a\s+seguir|abaixo|acima|\d+)"
-    r"|diagrama\s+(a\s+seguir|abaixo|acima|\d+)"
-    r"|grafico\s+(a\s+seguir|abaixo|acima|\d+)"
-    r"|ilustracao\s+(a\s+seguir|abaixo|acima)"
-    r"|fluxograma\s+(a\s+seguir|abaixo|acima)"
+    r"figura\s+(a\s+seguir|abaixo|acima|precedente|\d+)"
+    r"|imagem\s+(a\s+seguir|abaixo|acima|precedente|\d+)"
+    r"|diagrama\s+(a\s+seguir|abaixo|acima|precedente|\d+)"
+    r"|grafico\s+(a\s+seguir|abaixo|acima|precedente|\d+)"
+    r"|grafo\s+(a\s+seguir|abaixo|acima|precedente|\d+)"
+    r"|ilustracao\s+(a\s+seguir|abaixo|acima|precedente)"
+    r"|fluxograma\s+(a\s+seguir|abaixo|acima|precedente)"
     r"|observe\s+a\s+(figura|imagem|ilustracao|arvore\s+abaixo|arvore\s+a\s+seguir)"
     r"|conforme\s+(a\s+figura|a\s+imagem|o\s+diagrama|ilustrado\s+abaixo|mostrado\s+na\s+figura)"
     r")\b"
@@ -495,6 +652,188 @@ def _parse_options_from_block(
     return stem, options, expected_count
 
 
+def _check_ce_quarantine(
+    stem: str,
+    command: str,
+    raw_span: str,
+) -> tuple[str | None, bool]:
+    """Evaluate quality gates for CEBRASPE Certo/Errado items (no options expected)."""
+    if len(stem.strip()) < 15:
+        return "short_stem", False
+    combined = f"{command}\n{stem}" if command else stem
+    for pat in PDF_OPERATOR_PATTERNS:
+        if pat.search(combined):
+            return "pdf_operator_leak", False
+    if _VISUAL_DEPENDENCY_RE.search(fold_accents(combined)):
+        return "needs_visual_asset", False
+    rt_ok = verify_round_trip(stem, [], raw_span, question_type="ce")
+    if not rt_ok:
+        return "round_trip_mismatch", False
+    return None, True
+
+
+_CEBRASPE_ITEM_START_RE = re.compile(r"^(\d{1,3})(?:\s+(.*))?$")
+_CEBRASPE_SENTENCE_END_CHARS = (".", "?", "!", ":", ";", '"', "'", "”", "’")
+
+
+def _format_cebraspe_paragraphs(paras: list[list[str]]) -> str:
+    parts = [normalize_whitespace(" ".join(p)) for p in paras]
+    return "\n\n".join(p for p in parts if p)
+
+
+def _split_cebraspe_questions(pages: list[str]) -> list[ParsedCandidate]:
+    """Split CEBRASPE Certo/Errado pages into ParsedCandidate records with command pairing."""
+    # Collect (page_no, line, section, is_new_block) across non-skipped pages
+    entries: list[tuple[int, str, str, bool]] = []
+    current_section = ""
+
+    for page_idx, page_text in enumerate(pages):
+        if is_cover_or_non_question_page(page_text, "cebraspe", page_idx):
+            continue
+        # Detect section headers on raw page text before stripping noise
+        for raw_ln in page_text.splitlines():
+            sd = re.sub(r"^[\s\-–—]+|[\s\-–—]+$", "", fold_accents(raw_ln.strip()))
+            if sd in ("conhecimentos basicos", "conhecimentos especificos"):
+                current_section = sd
+
+        cleaned = strip_page_noise(page_text, "cebraspe")
+        new_block = True
+        for ln in cleaned.splitlines():
+            s = ln.strip()
+            if not s:
+                new_block = True
+                continue
+            entries.append((page_idx + 1, s, current_section, new_block))
+            new_block = False
+
+    candidates: list[ParsedCandidate] = []
+    seen_cmd_trigger = False
+    pre_paras: list[list[str]] = []
+    current_command = ""
+
+    cur_item: int | None = None
+    cur_page = 1
+    cur_sec = ""
+    cur_paras: list[list[str]] = []
+
+    def _finalize_item(is_eof: bool = False) -> None:
+        nonlocal current_command
+        if cur_item is None:
+            return
+        paras = [p for p in cur_paras if p]
+        if not paras:
+            return
+
+        # Locate the last intervening paragraph (j >= 1) that contains a command trigger
+        trig_idx: int | None = None
+        if not is_eof:
+            for j in range(1, len(paras)):
+                if _CEBRASPE_CMD_TRIGGER_RE.search(fold_accents(" ".join(paras[j]))):
+                    trig_idx = j
+
+        next_command = current_command
+        if trig_idx is None:
+            item_paras = paras
+        else:
+            # Advance past incomplete sentence continuations of item K
+            split_idx = 1
+            while split_idx < trig_idx:
+                prev_text = " ".join(paras[split_idx - 1]).strip()
+                if prev_text and not prev_text.endswith(_CEBRASPE_SENTENCE_END_CHARS):
+                    split_idx += 1
+                else:
+                    break
+
+            trig_text = " ".join(paras[trig_idx]).strip()
+            cmd_start = trig_idx
+            if trig_text and trig_text[0].islower():
+                # Trigger paragraph is a sentence continuation of a preceding command line
+                while cmd_start > split_idx:
+                    prev_text = " ".join(paras[cmd_start - 1]).strip()
+                    if prev_text and not prev_text.endswith((".", "?", "!")):
+                        cmd_start -= 1
+                    else:
+                        break
+
+            cmd_sentence = " ".join(ln for p in paras[cmd_start : trig_idx + 1] for ln in p)
+            if not _CEBRASPE_CMD_BACKREF_RE.search(fold_accents(cmd_sentence)):
+                # Self-contained command (does not refer back to preceding code/text/scenario)
+                split_idx = max(split_idx, cmd_start)
+
+            item_paras = paras[:split_idx]
+            cmd_paras = paras[split_idx:]
+            new_cmd = _format_cebraspe_paragraphs(cmd_paras)
+            if new_cmd:
+                next_command = new_cmd
+
+        raw_span = " ".join(ln for p in item_paras for ln in p)
+        stem = normalize_whitespace(raw_span)
+        q_reason, rt_ok = _check_ce_quarantine(stem, current_command, raw_span)
+        candidates.append(
+            ParsedCandidate(
+                banca="cebraspe",
+                number=cur_item,
+                stem=stem,
+                options=[],
+                page=cur_page,
+                raw_span=raw_span,
+                section=cur_sec,
+                gabarito_number=cur_item,
+                round_trip_ok=rt_ok,
+                quarantine_reason=q_reason,
+                question_type="ce",
+                command=current_command,
+            )
+        )
+        current_command = next_command
+
+    for page_no, ln, sec, is_new_block in entries:
+        folded_ln = fold_accents(ln)
+        m = _CEBRASPE_ITEM_START_RE.match(ln)
+        matched_item_num: int | None = None
+        if m:
+            n = int(m.group(1))
+            if 1 <= n <= 150:
+                if cur_item is None:
+                    if seen_cmd_trigger:
+                        matched_item_num = n
+                elif cur_item < n <= cur_item + 3:
+                    matched_item_num = n
+
+        if matched_item_num is not None:
+            if cur_item is None:
+                current_command = _format_cebraspe_paragraphs(pre_paras)
+            else:
+                _finalize_item(is_eof=False)
+            cur_item = matched_item_num
+            cur_page = page_no
+            cur_sec = sec
+            rest = (m.group(2) or "").strip() if m else ""
+            cur_paras = [[rest]] if rest else [[]]
+            continue
+
+        if cur_item is None:
+            if _CEBRASPE_CMD_TRIGGER_RE.search(folded_ln):
+                seen_cmd_trigger = True
+            if is_new_block or not pre_paras:
+                pre_paras.append([ln])
+            else:
+                pre_paras[-1].append(ln)
+        else:
+            # Handle both block-separated text and plain single-newline text
+            if cur_paras == [[]]:
+                cur_paras[0].append(ln)
+            elif is_new_block or _CEBRASPE_CMD_TRIGGER_RE.search(folded_ln):
+                cur_paras.append([ln])
+            else:
+                cur_paras[-1].append(ln)
+
+    if cur_item is not None:
+        _finalize_item(is_eof=True)
+
+    return candidates
+
+
 def split_questions_from_pages(
     pages: list[str],
     banca: str,
@@ -503,6 +842,9 @@ def split_questions_from_pages(
     banca = banca.lower()
     if banca not in VALID_BANCAS:
         raise ValueError(f"Unsupported banca: {banca!r}")
+
+    if banca == "cebraspe":
+        return _split_cebraspe_questions(pages)
 
     # Collect (page_num_1based, cleaned_line, section_name) across non-cover pages
     line_items: list[tuple[int, str, str]] = []
@@ -649,17 +991,42 @@ def split_questions_from_pages(
     return candidates
 
 
+def _extract_cebraspe_page_text(page: Any) -> str:
+    """Extract a CEBRASPE two-column page in reading order, paragraph-separated by blank lines."""
+    width = float(page.rect.width)
+    raw_blocks = [b for b in page.get_text("blocks") if b[6] == 0 and str(b[4]).strip()]
+    top_blocks = sorted(
+        [b for b in raw_blocks if (b[2] - b[0]) > width * 0.6 and b[1] < 120],
+        key=lambda b: (b[1], b[0]),
+    )
+    top_ids = {id(b) for b in top_blocks}
+    left_blocks = sorted(
+        [b for b in raw_blocks if id(b) not in top_ids and b[0] < width * 0.45],
+        key=lambda b: (b[1], b[0]),
+    )
+    right_blocks = sorted(
+        [b for b in raw_blocks if id(b) not in top_ids and b[0] >= width * 0.45],
+        key=lambda b: (b[1], b[0]),
+    )
+    ordered = top_blocks + left_blocks + right_blocks
+    return "\n\n".join(str(b[4]).strip() for b in ordered if str(b[4]).strip())
+
+
 def extract_questions_from_pdf(
     pdf_path: str | Path,
     banca: str,
 ) -> list[ParsedCandidate]:
     """Open a PDF via PyMuPDF and extract all candidate questions."""
+    banca_norm = banca.lower()
     doc = _require_pymupdf().open(str(pdf_path))
     try:
-        pages = [page.get_text("text") for page in doc]
+        if banca_norm == "cebraspe":
+            pages = [_extract_cebraspe_page_text(page) for page in doc]
+        else:
+            pages = [page.get_text("text") for page in doc]
     finally:
         doc.close()
-    return split_questions_from_pages(pages, banca)
+    return split_questions_from_pages(pages, banca_norm)
 
 
 # ---------------------------------------------------------------------------
@@ -674,6 +1041,24 @@ def _normalize_answer_token(token: str) -> str | None:
     if t in ("*", "#", "X", "N", "NULA", "ANULADA", "ANULADO"):
         return ANNULLED
     return None
+
+
+def _normalize_cebraspe_answer_token(token: str) -> str | None:
+    """Normalize a CEBRASPE answer token to 'C', 'E', or ANNULLED, or None."""
+    t = token.strip().upper()
+    if t in ("C", "E"):
+        return t
+    if t in ("X", "*", "#", "ANULADA", "ANULADO", "NULA", "-"):
+        return ANNULLED
+    return None
+
+
+def _is_cebraspe_gabarito_section_header(folded_line: str) -> bool:
+    return bool(
+        re.match(r"^cargo\s+\d+\s*[:–—-]", folded_line)
+        or folded_line.startswith("conhecimentos basicos")
+        or folded_line.startswith("conhecimentos especificos")
+    )
 
 
 def parse_gabarito_text(pages: list[str], banca: str) -> dict[str, dict[int, str]]:
@@ -884,6 +1269,102 @@ def parse_gabarito_text(pages: list[str], banca: str) -> dict[str, dict[int, str
                         if k != cur_sec and qn not in sec_dict:
                             sec_dict[qn] = ans
 
+    elif banca == "cebraspe":
+        cur_sec = "default"
+        for page_text in pages:
+            lines = [ln.strip() for ln in page_text.splitlines() if ln.strip()]
+            folded_lines = [fold_accents(ln) for ln in lines]
+            page_headers = [fl for fl in folded_lines if _is_cebraspe_gabarito_section_header(fl)]
+            single_page_header = page_headers[0] if len(page_headers) == 1 else None
+            if single_page_header is not None:
+                cur_sec = single_page_header
+            sections.setdefault(cur_sec, {})
+
+            i = 0
+            while i < len(lines):
+                ln = lines[i]
+                folded = folded_lines[i]
+
+                if _is_cebraspe_gabarito_section_header(folded):
+                    cur_sec = folded
+                    sections.setdefault(cur_sec, {})
+                    i += 1
+                    continue
+
+                # Ignore legend / metadata / table label lines
+                if (
+                    folded.startswith("obs.")
+                    or "item anulado" in folded
+                    or "gabaritos oficiais" in folded
+                    or "gabarito oficial" in folded
+                    or folded.startswith("aplicacao:")
+                    or folded in ("item", "gabarito")
+                ):
+                    i += 1
+                    continue
+
+                # Case 1: Horizontal "Item 51 52 ... \n Gabarito C E ..." or space-separated number row
+                item_row_match = re.match(r"^(?:item\s+)?((?:\d{1,3}\s+)+\d{1,3})$", folded)
+                if item_row_match and i + 1 < len(lines):
+                    next_ln = lines[i + 1]
+                    next_stripped = re.sub(r"^gabarito\s+", "", next_ln, flags=re.IGNORECASE).strip()
+                    num_toks = item_row_match.group(1).split()
+                    ans_toks = next_stripped.split()
+                    if len(ans_toks) >= len([t for t in num_toks if int(t) > 0]):
+                        # Check if ans_toks look like CEBRASPE answers or '0' padding
+                        parsed_pairs: list[tuple[int, str]] = []
+                        valid_row = True
+                        for nt, at in zip(num_toks, ans_toks):
+                            num_val = int(nt)
+                            if num_val == 0:
+                                if at != "0":
+                                    valid_row = False
+                                    break
+                                continue
+                            if at == "0":
+                                continue
+                            norm = _normalize_cebraspe_answer_token(at)
+                            if norm is None:
+                                valid_row = False
+                                break
+                            parsed_pairs.append((num_val, norm))
+                        if valid_row and parsed_pairs:
+                            for qn, ans in parsed_pairs:
+                                if 1 <= qn <= 200:
+                                    sections[cur_sec][qn] = ans
+                            i += 2
+                            continue
+
+                # Case 2: Vertical PyMuPDF layout ("51\n52\n...\n0\nC\nE\n...\n0")
+                if re.match(r"^\d{1,3}$", ln) and 1 <= int(ln) <= 200:
+                    raw_nums: list[int] = []
+                    while i < len(lines) and re.match(r"^\d{1,3}$", lines[i]):
+                        raw_nums.append(int(lines[i]))
+                        i += 1
+                    non_zero_nums = [n for n in raw_nums if 1 <= n <= 200]
+                    if non_zero_nums:
+                        ans_tokens: list[str] = []
+                        while i < len(lines) and len(ans_tokens) < len(non_zero_nums):
+                            tok = lines[i]
+                            if tok == "0":
+                                i += 1
+                                continue
+                            norm = _normalize_cebraspe_answer_token(tok)
+                            if norm is not None:
+                                ans_tokens.append(norm)
+                                i += 1
+                            else:
+                                break
+                        # Consume trailing '0' padding lines after answers
+                        while i < len(lines) and lines[i] == "0":
+                            i += 1
+                        if len(ans_tokens) == len(non_zero_nums):
+                            for qn, ans in zip(non_zero_nums, ans_tokens):
+                                sections[cur_sec][qn] = ans
+                    continue
+
+                i += 1
+
     else:
         raise ValueError(f"Unsupported banca: {banca!r}")
 
@@ -1009,6 +1490,25 @@ def match_gabarito_section(
                 return v
         if len(sections) == 1 and "default" in sections:
             return sections["default"]
+
+    elif banca == "cebraspe":
+        if len(sections) == 1:
+            return next(iter(sections.values()))
+        stop_words = {"de", "da", "do", "dos", "das", "em", "e", "para", "os", "as", "no", "na"}
+        query_tokens = set(re.findall(r"[a-z0-9]+", f"{role_f} {cad_f}")) - stop_words
+        best_key = None
+        best_score = -1.0
+        for k, v in sections.items():
+            k_tokens = set(re.findall(r"[a-z0-9]+", k)) - stop_words
+            if not k_tokens or not query_tokens:
+                continue
+            inter = len(query_tokens & k_tokens)
+            score = inter / max(len(query_tokens), len(k_tokens))
+            if score > best_score:
+                best_score = score
+                best_key = k
+        if best_key is not None and best_score > 0.0:
+            return sections[best_key]
 
     return None
 
