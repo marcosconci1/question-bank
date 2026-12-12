@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 
-BOARD_FORMATS = frozenset({"fgv", "iades", "cesgranrio", "fcpc"})
+BOARD_FORMATS = frozenset({"fgv", "iades", "cesgranrio", "fcpc", "cebraspe"})
 _BOARD_OPTION_ALIASES = {
     "banca": "board",
     "organ": "agency",

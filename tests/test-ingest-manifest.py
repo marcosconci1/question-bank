@@ -35,3 +35,32 @@ def test_manifest_rejects_duplicate_ids(tmp_path: Path):
     manifest.write_text(json.dumps([entry, entry]))
     with pytest.raises(ValueError, match="duplicate source id"):
         load_manifest(manifest)
+
+
+def test_manifest_accepts_cebraspe_board(tmp_path: Path):
+    manifest = tmp_path / "sources.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "pf-2025",
+                    "kind": "pdf-board",
+                    "path": "booklet.pdf",
+                    "exam": "cebraspe",
+                    "year": 2025,
+                    "options": {
+                        "board": "cebraspe",
+                        "agency": "PF",
+                        "role": "Perito Criminal Federal - Area 3",
+                        "booklet": "Caderno 1",
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    source = load_manifest(manifest)[0]
+    assert source.id == "pf-2025"
+    assert source.kind == "pdf-board"
+    assert source.exam == "cebraspe"
+    assert source.options["board"] == "cebraspe"

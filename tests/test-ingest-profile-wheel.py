@@ -65,7 +65,7 @@ from question_bank.ingest.csv_adapter import CsvAdapter
 from question_bank.ingest.manifest import Source
 from question_bank.ingest.profiles import list_profiles, load_profile
 
-expected = ["cesgranrio", "enade", "fcpc", "fgv", "iades", "poscomp"]
+expected = ["cebraspe", "cesgranrio", "enade", "fcpc", "fgv", "iades", "poscomp"]
 actual = list_profiles()
 assert actual == expected, actual
 for name in expected:

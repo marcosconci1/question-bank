@@ -1,0 +1,8 @@
+name = "cebraspe"
+kind = "pdf-board"
+exam = "cebraspe"
+description = "CEBRASPE (CESPE) Certo/Errado public-sector exam booklet and answer key."
+
+[options]
+board = "cebraspe"
+answer_key_kind = "final"

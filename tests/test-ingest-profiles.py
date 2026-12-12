@@ -26,9 +26,11 @@ def _make_pdf(path: Path, pages: list[str]) -> Path:
 
 def test_builtin_toml_profiles_load_cleanly():
     names = list_profiles()
-    assert {"fgv", "iades", "cesgranrio", "fcpc", "poscomp", "enade"} <= set(names)
+    assert {"cebraspe", "fgv", "iades", "cesgranrio", "fcpc", "poscomp", "enade"} <= set(names)
     for name in names:
+        builtin = load_profile(name)
         profile = load_profile(name, profiles_dir=EXAMPLES_DIR)
+        assert builtin == profile
         assert profile.name == name
         assert profile.kind in {"csv", "json", "pdf-board", "pdf-llm"}
         assert profile.exam
