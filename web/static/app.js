@@ -552,8 +552,19 @@
     stemBox.appendChild(renderBlockOrContent(question.stem));
     app.appendChild(stemBox);
 
-    // Multiple Choice vs Discursive
-    const isDiscursive = question.type === 'discursive' || !question.options;
+    // Multiple Choice / Certo-Errado vs Discursive
+    const CE_CHOICES = [
+      {letter: 'C', label: 'Certo'},
+      {letter: 'E', label: 'Errado'}
+    ];
+    function formatCeLabel(letter) {
+      if (letter === 'C') return 'Certo (C)';
+      if (letter === 'E') return 'Errado (E)';
+      return String(letter || '');
+    }
+
+    const isCe = question.type === 'ce';
+    const isDiscursive = question.type === 'discursive' || (!isCe && !question.options);
     let selectedOption = null;
     let submitted = false;
 
@@ -568,9 +579,14 @@
       optionsContainer.className = 'options-list';
       const letters = ['A', 'B', 'C', 'D', 'E'];
       const optRows = [];
+      const choices = isCe
+        ? CE_CHOICES.map(c => ({letter: c.letter, content: c.label}))
+        : (question.options || []).map((opt, idx) => ({
+            letter: letters[idx] || String.fromCharCode(65 + idx),
+            content: opt
+          }));
 
-      (question.options || []).forEach((opt, idx) => {
-        const letter = letters[idx] || String.fromCharCode(65 + idx);
+      choices.forEach(({letter, content}) => {
         const row = document.createElement('div');
         row.className = 'option-row';
         row.setAttribute('data-letter', letter);
@@ -581,7 +597,7 @@
 
         const contentDiv = document.createElement('div');
         contentDiv.style.flex = '1';
-        contentDiv.appendChild(renderBlockOrContent(opt));
+        contentDiv.appendChild(renderBlockOrContent(content));
 
         row.appendChild(letterSpan);
         row.appendChild(contentDiv);
@@ -602,15 +618,16 @@
       app.appendChild(optionsContainer);
       app.appendChild(submitBtn);
 
-      // Keyboard handler for A-E and Enter
+      // Keyboard handler for A-E (or C/E for Certo/Errado) and Enter
       window._practiceKeyHandler = (e) => {
         if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
         const key = e.key.toUpperCase();
-        if (!submitted && ['A', 'B', 'C', 'D', 'E'].includes(key)) {
-          const idx = key.charCodeAt(0) - 65;
-          if (optRows[idx]) {
+        const validKeys = isCe ? ['C', 'E'] : ['A', 'B', 'C', 'D', 'E'];
+        if (!submitted && validKeys.includes(key)) {
+          const targetRow = optRows.find(r => r.getAttribute('data-letter') === key);
+          if (targetRow) {
             for (const r of optRows) r.classList.remove('selected');
-            optRows[idx].classList.add('selected');
+            targetRow.classList.add('selected');
             selectedOption = key;
             submitBtn.disabled = false;
           }
@@ -620,7 +637,7 @@
           } else if (submitted) {
             submitBtn.click();
           }
-        } else if (e.key.toUpperCase() === 'N' && submitted) {
+        } else if (key === 'N' && submitted) {
           submitBtn.click();
         }
       };
@@ -669,9 +686,11 @@
             if (isCorrect) {
               callout.innerHTML = `<div class="callout-title">\u2713 Correct</div>`;
             } else {
+              const displayCorrect = isCe ? formatCeLabel(correctAns) : correctAns;
+              const displaySelected = isCe ? formatCeLabel(selectedOption) : selectedOption;
               callout.innerHTML = `
-                <div class="callout-title">\u2717 Not quite - the answer is ${escapeHtml(correctAns)}</div>
-                <div class="quiet">You chose ${escapeHtml(selectedOption)}</div>
+                <div class="callout-title">\u2717 Not quite - the answer is ${escapeHtml(displayCorrect)}</div>
+                <div class="quiet">You chose ${escapeHtml(displaySelected)}</div>
               `;
             }
             feedbackArea.appendChild(callout);
@@ -853,7 +872,9 @@
     });
 
     const kbHint = document.createElement('span');
-    kbHint.textContent = isDiscursive ? '' : '[A-E] select \u2022 [Enter] submit';
+    kbHint.textContent = isDiscursive
+      ? ''
+      : (isCe ? '[C/E] select \u2022 [Enter] submit' : '[A-E] select \u2022 [Enter] submit');
 
     bottomHelper.appendChild(skipLink);
     bottomHelper.appendChild(kbHint);
@@ -923,7 +944,7 @@
       <div class="search-bar">
         <input type="text" id="search-input" class="search-input" placeholder="Search questions by topic, concept, or keywords..." autofocus>
         <div class="search-filters">
-          <select id="search-exam"><option value="">all exams</option><option value="poscomp">POSCOMP</option><option value="enade">ENADE</option></select>
+          <select id="search-exam"><option value="">all exams</option></select>
           <input type="number" id="search-year" placeholder="Year" style="width:5rem; background:transparent; border:none; border-bottom:1px solid var(--quiet); color:var(--ink); padding:2px 4px; outline:none;">
         </div>
       </div>
@@ -934,6 +955,25 @@
     const examSelect = document.getElementById('search-exam');
     const yearInput = document.getElementById('search-year');
     const resultsContainer = document.getElementById('search-results');
+
+    const questions = await fetchQuestions({status: 'active'});
+    const activeExams = Array.from(new Set(questions.map(q => q.exam).filter(Boolean))).sort();
+    const exams = activeExams.length ? activeExams : ['poscomp', 'enade'];
+    const prevExam = examSelect.value;
+    examSelect.innerHTML = '';
+    const allOpt = document.createElement('option');
+    allOpt.value = '';
+    allOpt.textContent = 'all exams';
+    examSelect.appendChild(allOpt);
+    for (const exam of exams) {
+      const opt = document.createElement('option');
+      opt.value = exam;
+      opt.textContent = exam.toUpperCase();
+      examSelect.appendChild(opt);
+    }
+    if (prevExam && exams.includes(prevExam)) {
+      examSelect.value = prevExam;
+    }
 
     let debounceTimer = null;
     function doSearch() {
@@ -1072,18 +1112,28 @@
     stemBox.appendChild(renderBlockOrContent(question.stem));
     app.appendChild(stemBox);
 
-    if (question.options) {
+    const readOnlyChoices = question.type === 'ce'
+      ? [
+          {letter: 'C', content: 'Certo'},
+          {letter: 'E', content: 'Errado'}
+        ]
+      : (question.options || []).map((opt, idx) => ({
+          letter: ['A', 'B', 'C', 'D', 'E'][idx] || '',
+          content: opt
+        }));
+
+    if (readOnlyChoices.length) {
       const opts = document.createElement('div');
       opts.className = 'options-list';
-      const letters = ['A', 'B', 'C', 'D', 'E'];
-      question.options.forEach((opt, idx) => {
+      readOnlyChoices.forEach(({letter, content}) => {
         const row = document.createElement('div');
         row.className = 'option-row';
+        row.setAttribute('data-letter', letter);
         const letSpan = document.createElement('span');
         letSpan.className = 'option-letter';
-        letSpan.textContent = letters[idx] || '';
+        letSpan.textContent = letter;
         const body = document.createElement('div');
-        body.appendChild(renderBlockOrContent(opt));
+        body.appendChild(renderBlockOrContent(content));
         row.appendChild(letSpan);
         row.appendChild(body);
         opts.appendChild(row);

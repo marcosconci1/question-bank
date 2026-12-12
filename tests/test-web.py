@@ -278,6 +278,30 @@ function findButtonByText(root, label) {
   return null;
 }
 
+function findByAttr(root, attr, value) {
+  if (root.getAttribute && root.getAttribute(attr) === value) return root;
+  for (const ch of root.children || []) {
+    const hit = findByAttr(ch, attr, value);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function hasTag(root, tagName) {
+  if (root.tagName === tagName) return true;
+  for (const ch of root.children || []) {
+    if (hasTag(ch, tagName)) return true;
+  }
+  return false;
+}
+
+function dispatchWindowKey(key) {
+  const evt = { key, target: { tagName: 'BODY' }, preventDefault() {} };
+  for (const fn of (winListeners['keydown'] || [])) {
+    fn(evt);
+  }
+}
+
 (async () => {
   const ctx = vm.createContext({
     window: windowObj,
@@ -307,17 +331,46 @@ function findButtonByText(root, label) {
   vm.runInContext(appCode, ctx, { filename: 'app.js' });
   await settle();
 
+  let practiceAppText = null;
+  let practiceHasTextarea = null;
+
   if (cfg.action === 'start_practice') {
+    if (cfg.selectExam) {
+      const homeExam = document.getElementById('home-exam');
+      if (homeExam) homeExam.value = cfg.selectExam;
+    }
     const startBtn = findButtonByText(appEl, 'Start practice');
     if (startBtn) {
       await startBtn.click();
       await settle();
+    }
+    practiceAppText = appEl.textContent;
+    practiceHasTextarea = hasTag(appEl, 'TEXTAREA');
+
+    if (cfg.answerLetter) {
+      const choiceRow = findByAttr(appEl, 'data-letter', cfg.answerLetter);
+      if (choiceRow) {
+        await choiceRow.click();
+      }
+      const submitBtn = findButtonByText(appEl, 'Submit');
+      if (submitBtn && !submitBtn.disabled) {
+        await submitBtn.click();
+        await settle();
+      }
+    } else if (cfg.answerViaKey) {
+      dispatchWindowKey(cfg.answerViaKey);
+      const submitBtn = findButtonByText(appEl, 'Submit');
+      if (submitBtn && !submitBtn.disabled) {
+        await submitBtn.click();
+        await settle();
+      }
     }
   } else if (cfg.navigateHash) {
     windowObj.location.hash = cfg.navigateHash;
     await settle();
   }
 
+  const searchExamEl = document.getElementById('search-exam');
   const out = {
     localStorage: localStorage.dump(),
     selectedUser: userSelect.value,
@@ -328,6 +381,11 @@ function findButtonByText(root, label) {
     })),
     hash: windowObj.location.hash,
     appText: appEl.textContent,
+    practiceAppText,
+    practiceHasTextarea,
+    searchExamOptions: searchExamEl
+      ? searchExamEl.children.map(o => ({ value: o.value, text: o.textContent }))
+      : null,
     alerts,
   };
   process.stdout.write(JSON.stringify(out));
@@ -379,7 +437,14 @@ def _serve_test_app(app, *, fail_get_users: bool = False, fail_post_users: bool 
                 headers["content-type"] = self.headers["content-type"]
             with lock:
                 res = client.request(method, self.path, content=raw_body, headers=headers)
-                requests_log.append({"method": method, "path": self.path, "status": res.status_code})
+                requests_log.append(
+                    {
+                        "method": method,
+                        "path": self.path,
+                        "status": res.status_code,
+                        "body": raw_body.decode("utf-8", errors="replace"),
+                    }
+                )
             body_bytes = res.content
             self.send_response(res.status_code)
             self.send_header("Content-Type", res.headers.get("content-type", "application/json"))
@@ -412,6 +477,9 @@ def _run_app_js(
     initial_hash: str = "#/",
     action: str | None = None,
     navigate_hash: str | None = None,
+    select_exam: str | None = None,
+    answer_letter: str | None = None,
+    answer_via_key: str | None = None,
     fail_get_users: bool = False,
     fail_post_users: bool = False,
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
@@ -427,6 +495,9 @@ def _run_app_js(
             "initialHash": initial_hash,
             "action": action,
             "navigateHash": navigate_hash,
+            "selectExam": select_exam,
+            "answerLetter": answer_letter,
+            "answerViaKey": answer_via_key,
         }
         proc = subprocess.run(
             [node, "-e", _NODE_HARNESS, json.dumps(cfg)],
@@ -984,6 +1055,89 @@ def test_web_api_grades_ce_questions_and_rejects_invalid_answers(web_bank):
     recorded = answers.read_answers(answers.answers_path(root, "student"))
     assert len(recorded) == 2
     assert [r["given_answer"] for r in recorded] == ["C", "E"]
+
+
+def test_web_ui_renders_and_submits_ce_question_as_certo_errado(web_bank, monkeypatch):
+    monkeypatch.delenv("QUESTION_BANK_USER", raising=False)
+    root, _ = web_bank
+    stem_text = "No modelo relacional, uma chave primaria identifica unicamente cada tupla."
+    ce_q = {
+        "schema_version": 2,
+        "id": "pf-2018-52",
+        "exam": "pf",
+        "year": 2018,
+        "number": 52,
+        "type": "ce",
+        "status": "active",
+        "stem": [
+            {"type": "text", "content": stem_text},
+        ],
+        "answer": "C",
+        "tags": ["databases", "sql"],
+    }
+    (root / "questions" / f"{ce_q['id']}.json").write_text(json.dumps(ce_q), encoding="utf-8")
+
+    app = create_app(root)
+    ui, requests_log = _run_app_js(
+        app,
+        initial_storage={},
+        action="start_practice",
+        select_exam="pf",
+        answer_letter="C",
+    )
+
+    assert all(r["status"] < 400 for r in requests_log), requests_log
+    assert ui["alerts"] == []
+    assert ui["hash"] == "#/practice"
+
+    # Practice screen renders stem and Certo/Errado choices, NOT discursive controls
+    practice_text = ui["practiceAppText"]
+    assert stem_text in practice_text
+    assert "Certo" in practice_text
+    assert "Errado" in practice_text
+    assert "Reveal rubric" not in practice_text
+    assert ui["practiceHasTextarea"] is False
+    assert "[C/E] select" in practice_text
+
+    # Clicking 'C' and 'Submit' posts given_answer: "C" to /api/u/default/answer (HTTP 200)
+    answer_reqs = [
+        r for r in requests_log if r["method"] == "POST" and r["path"] == "/api/u/default/answer"
+    ]
+    assert len(answer_reqs) == 1
+    assert answer_reqs[0]["status"] == 200
+    payload = json.loads(answer_reqs[0]["body"])
+    assert payload["question_id"] == ce_q["id"]
+    assert payload["given_answer"] == "C"
+
+    # Feedback shows Correct and answer is persisted in answers.jsonl
+    assert "Correct" in ui["appText"]
+    recorded = answers.read_answers(answers.answers_path(root, "default"))
+    assert len(recorded) == 1
+    assert recorded[0]["question_id"] == ce_q["id"]
+    assert recorded[0]["given_answer"] == "C"
+    assert recorded[0]["is_correct"] is True
+
+    # Keyboard shortcut 'E' + Submit records wrong answer and shows readable CE label
+    ui_wrong, reqs_wrong = _run_app_js(
+        app,
+        initial_storage={"qb_user": "default"},
+        action="start_practice",
+        select_exam="pf",
+        answer_via_key="E",
+    )
+    assert all(r["status"] < 400 for r in reqs_wrong), reqs_wrong
+    assert "Certo (C)" in ui_wrong["appText"]
+    assert "Errado (E)" in ui_wrong["appText"]
+
+    # Search screen dynamically populates #search-exam with active exams including PF
+    ui_search, _ = _run_app_js(
+        app,
+        initial_storage={"qb_user": "default"},
+        initial_hash="#/search",
+    )
+    exam_vals = [opt["value"] for opt in ui_search["searchExamOptions"]]
+    assert exam_vals[0] == ""
+    assert "pf" in exam_vals
 
 
 def test_stats_ordering_and_activity(web_bank):
