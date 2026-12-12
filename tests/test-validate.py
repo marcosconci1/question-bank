@@ -417,3 +417,162 @@ def test_concurso_validation_rejects_missing_or_invalid_provenance_and_bad_years
     bad_src["provenance"]["sources"][0]["url"] = "https://www.qconcursos.com/questoes/123"
     assert "invalid_provenance_sources" in codes(validate_one(tmp_path / "bad-src", bad_src))
 
+
+def make_ce_question(
+    exam: str = "pf",
+    question_id: str | None = None,
+    answer: str = "C",
+    number: int = 51,
+) -> dict:
+    qid = question_id or f"{exam}-perito-2018-area3-{number:03d}"
+    return {
+        "id": qid,
+        "type": "ce",
+        "exam": exam,
+        "year": 2018,
+        "number": number,
+        "stem": (
+            "Em redes de computadores, o protocolo TCP oferece entrega confiável e "
+            "ordenada de fluxo de bytes entre processos em sistemas finais."
+        ),
+        "answer": answer,
+        "source": f"CEBRASPE - PF 2018 (Perito Criminal Federal - Área 3), item {number}",
+        "tags": ["redes-de-computadores"],
+        "provenance": {
+            "banca": "cebraspe",
+            "organ": "Polícia Federal",
+            "role": "Perito Criminal Federal - Área 3",
+            "roles": ["Perito Criminal Federal - Área 3"],
+            "year": 2018,
+            "exam_date": "2018-09-16",
+            "caderno": "Caderno Único",
+            "cadernos": ["Caderno Único"],
+            "gabarito_kind": "definitivo",
+            "prova_url": "https://cdn.cebraspe.org.br/concursos/PF_18/arquivos/prova_area3.pdf",
+            "prova_sha256": "a" * 64,
+            "gabarito_url": "https://cdn.cebraspe.org.br/concursos/PF_18/arquivos/gabarito_area3.pdf",
+            "gabarito_sha256": "b" * 64,
+            "sources": [
+                {
+                    "kind": "prova",
+                    "url": "https://cdn.cebraspe.org.br/concursos/PF_18/arquivos/prova_area3.pdf",
+                    "sha256": "a" * 64,
+                },
+                {
+                    "kind": "definitivo",
+                    "url": "https://cdn.cebraspe.org.br/concursos/PF_18/arquivos/gabarito_area3.pdf",
+                    "sha256": "b" * 64,
+                },
+            ],
+            "round_trip_verified": True,
+        },
+    }
+
+
+@pytest.mark.parametrize("exam", ["pf", "cebraspe"])
+@pytest.mark.parametrize("answer", ["C", "E"])
+def test_ce_question_validates_with_pf_and_cebraspe_provenance(tmp_path, exam, answer):
+    question = make_ce_question(exam=exam, answer=answer, number=120)
+    result = validate_one(tmp_path / f"{exam}-{answer}-str", question)
+    assert result.format_clean
+    assert not result.warnings
+
+    block_question = make_ce_question(
+        exam=exam,
+        question_id=f"{exam}-perito-2018-area3-150",
+        answer=answer,
+        number=150,
+    )
+    block_question["stem"] = [
+        {"type": "text", "content": question["stem"]},
+    ]
+    block_result = validate_one(tmp_path / f"{exam}-{answer}-blocks", block_question)
+    assert block_result.format_clean
+    assert not block_result.warnings
+
+
+def test_ce_question_rejects_invalid_answer_options_and_rubric(tmp_path):
+    missing_answer = make_ce_question()
+    missing_answer.pop("answer")
+    res_missing = validate_one(tmp_path / "missing-answer", missing_answer)
+    assert not res_missing.format_clean
+    assert "missing_required_field" in codes(res_missing)
+
+    for idx, bad_value in enumerate(["A", "c", True, ""]):
+        bad_answer = make_ce_question()
+        bad_answer["answer"] = bad_value
+        res_bad = validate_one(tmp_path / f"bad-answer-{idx}", bad_answer)
+        assert not res_bad.format_clean
+        assert "invalid_answer" in codes(res_bad)
+        assert any(
+            issue.code == "invalid_answer" and issue.message == "ce answer must be 'C' or 'E'"
+            for issue in res_bad.errors
+        )
+
+    with_options = make_ce_question()
+    with_options["options"] = ["Certo", "Errado"]
+    res_options = validate_one(tmp_path / "with-options", with_options)
+    assert not res_options.format_clean
+    assert "forbidden_options" in codes(res_options)
+
+    with_rubric = make_ce_question()
+    with_rubric["rubric"] = "Justificativa esperada."
+    res_rubric = validate_one(tmp_path / "with-rubric", with_rubric)
+    assert not res_rubric.format_clean
+    assert "forbidden_rubric" in codes(res_rubric)
+
+    bad_type = make_ce_question()
+    bad_type["type"] = "essay"
+    res_type = validate_one(tmp_path / "bad-type", bad_type)
+    assert not res_type.format_clean
+    assert "invalid_type" in codes(res_type)
+    assert any(
+        issue.code == "invalid_type" and issue.message == "type must be 'mc', 'discursive', or 'ce'"
+        for issue in res_type.errors
+    )
+
+
+@pytest.mark.parametrize("exam", ["pf", "cebraspe"])
+def test_ce_verified_record_and_provenance_enforcement(tmp_path, exam):
+    verified = make_ce_question(exam=exam)
+    verified["stem"] = "Considere a arquitetura de sistemas distribuídos onde o protocolo garante"
+    res_verified = validate_one(tmp_path / f"{exam}-verified", verified)
+    assert res_verified.format_clean
+    assert "stem_ends_mid_sentence" not in codes(res_verified)
+
+    unverified = make_ce_question(exam=exam)
+    unverified["stem"] = verified["stem"]
+    unverified["provenance"]["round_trip_verified"] = False
+    res_unverified = validate_one(tmp_path / f"{exam}-unverified", unverified)
+    assert res_unverified.format_clean
+    assert "stem_ends_mid_sentence" in codes(res_unverified)
+
+    mismatched = make_ce_question(exam=exam)
+    mismatched["stem"] = verified["stem"]
+    res_mismatched = validate_one(
+        tmp_path / f"{exam}-mismatched",
+        mismatched,
+        filename=f"{exam}-different-id.json",
+    )
+    assert "id_filename_mismatch" in codes(res_mismatched)
+    assert "stem_ends_mid_sentence" in codes(res_mismatched)
+
+    no_prov = make_ce_question(exam=exam)
+    no_prov.pop("provenance")
+    res_no_prov = validate_one(tmp_path / f"{exam}-no-prov", no_prov)
+    assert not res_no_prov.format_clean
+    assert "missing_provenance" in codes(res_no_prov)
+
+    for idx, bad_url in enumerate(
+        [
+            "https://www.qconcursos.com/questoes-de-concursos/questoes/12345",
+            "https://www.pciconcursos.com.br/provas/pf-2018.pdf",
+        ]
+    ):
+        bad_src = make_ce_question(exam=exam)
+        bad_src["provenance"]["prova_url"] = bad_url
+        bad_src["provenance"]["sources"][0]["url"] = bad_url
+        res_bad_src = validate_one(tmp_path / f"{exam}-bad-src-{idx}", bad_src)
+        assert not res_bad_src.format_clean
+        assert "invalid_provenance_sources" in codes(res_bad_src)
+

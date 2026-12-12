@@ -19,7 +19,7 @@ from typing import Any
 REQUIRED_FIELDS = ("id", "type", "exam", "year", "number", "stem", "source", "tags")
 POSCOMP_YEAR_RANGE = range(2002, 2026)
 ENADE_YEARS = frozenset({2005, 2008, 2011, 2014, 2017, 2021})
-CONCURSO_EXAMS = frozenset({"fgv", "iades", "cesgranrio", "fcpc"})
+CONCURSO_EXAMS = frozenset({"fgv", "iades", "cesgranrio", "fcpc", "pf", "cebraspe"})
 EXAM_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 CONCURSO_YEAR_RANGE = range(1990, 2031)
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -216,8 +216,8 @@ def validate_question(
         _add(result, "invalid_number", f"number must be an integer from 1 through {max_number}")
 
     question_type = question.get("type")
-    if question_type not in {"mc", "discursive"}:
-        _add(result, "invalid_type", "type must be 'mc' or 'discursive'")
+    if question_type not in {"mc", "discursive", "ce"}:
+        _add(result, "invalid_type", "type must be 'mc', 'discursive', or 'ce'")
 
     stem = content_text(question.get("stem"))
     if stem is None:
@@ -258,6 +258,17 @@ def validate_question(
             _add(result, "forbidden_answer", "discursive questions must not include answer")
         if content_text(question.get("rubric")) is None:
             _add(result, "invalid_rubric_content", "discursive rubric must be non-empty schema-v2 content")
+    elif question_type == "ce":
+        if "answer" not in question:
+            _add(result, "missing_required_field", "missing required field: answer")
+        else:
+            answer = question.get("answer")
+            if not isinstance(answer, str) or answer not in {"C", "E"}:
+                _add(result, "invalid_answer", "ce answer must be 'C' or 'E'")
+        if "options" in question:
+            _add(result, "forbidden_options", "ce questions must not include options")
+        if "rubric" in question:
+            _add(result, "forbidden_rubric", "ce questions must not include rubric")
 
     if exam == "enade":
         if question.get("component") not in {"general-education", "specific"}:
@@ -444,9 +455,17 @@ def is_verified_concurso_record(question: dict[str, Any], path: Path) -> bool:
         or provenance.get("round_trip_verified") is not True
     ):
         return False
+    question_type = question.get("type")
+    if question_type == "ce":
+        answer = question.get("answer")
+        return (
+            "options" not in question
+            and isinstance(answer, str)
+            and answer in {"C", "E"}
+        )
     options = question.get("options")
     return (
-        question.get("type") == "mc"
+        question_type == "mc"
         and isinstance(options, list)
         and len(options) in {4, 5}
         and isinstance(question.get("answer"), str)
