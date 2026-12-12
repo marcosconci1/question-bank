@@ -90,3 +90,70 @@ def test_cli_auto_falls_back_when_the_vector_store_is_down(keyless_cli, monkeypa
 def test_cli_index_without_a_key_is_a_clean_noop(keyless_cli, capsys):
     assert cli.main(["index", "--json"]) == errors.EXIT_OK
     assert json.loads(capsys.readouterr().out)["mode"] == "lexical"
+
+
+def test_lexical_search_finds_ce_pf_questions(tmp_path):
+    questions = tmp_path / "questions"
+    questions.mkdir()
+    records = [
+        {
+            "id": "pf-2018-perito-area3-051",
+            "exam": "pf",
+            "year": 2018,
+            "number": 51,
+            "type": "ce",
+            "status": "active",
+            "stem": [
+                {"type": "text", "content": "No que se refere à computação forense, julgue o item seguinte."},
+                {"type": "text", "content": "A cadeia de custódia garante a integridade da evidência digital por meio de hash criptográfico."},
+            ],
+            "answer": "C",
+            "tags": ["seguranca-da-informacao"],
+        },
+        {
+            "id": "pf-2018-perito-area3-052",
+            "exam": "pf",
+            "year": 2018,
+            "number": 52,
+            "type": "ce",
+            "status": "active",
+            "stem": [
+                {"type": "text", "content": "A respeito de redes TCP/IP, julgue o próximo item."},
+                {"type": "text", "content": "O protocolo UDP realiza controle de congestionamento orientado a conexão."},
+            ],
+            "answer": "E",
+            "tags": ["redes-de-computadores"],
+        },
+        {
+            "id": "poscomp-2018-10",
+            "exam": "poscomp",
+            "year": 2018,
+            "number": 10,
+            "type": "mc",
+            "status": "active",
+            "stem": "Sobre computação forense e hash criptográfico, assinale a alternativa correta.",
+            "options": ["SHA-256", "MD4"],
+            "answer": "A",
+            "tags": ["seguranca-da-informacao"],
+        },
+    ]
+    for record in records:
+        (questions / f"{record['id']}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    # Match item text with exam="pf" filter
+    item_hits = lexical.search("cadeia de custodia hash criptografico", exam="pf", root=tmp_path)
+    assert [hit["id"] for hit in item_hits] == ["pf-2018-perito-area3-051"]
+    hit = item_hits[0]
+    assert hit["type"] == "ce"
+    assert hit["exam"] == "pf"
+    assert hit["engine"] == "lexical"
+    assert "computação forense" in hit["preview"]
+    assert "cadeia de custódia" in hit["preview"]
+    assert "\n" not in hit["preview"]
+
+    # Match command text across PF CE items
+    cmd_hits = lexical.search("redes tcp ip", exam="pf", root=tmp_path)
+    assert [row["id"] for row in cmd_hits] == ["pf-2018-perito-area3-052"]
+    assert cmd_hits[0]["type"] == "ce"
+    assert cmd_hits[0]["exam"] == "pf"
+

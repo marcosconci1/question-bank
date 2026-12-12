@@ -477,3 +477,158 @@ async def test_list_topics_matches_accent_and_case_insensitively_and_documents_u
     assert [t["slug"] for t in accented_verificacao["topics"]] == ["verificacao-validacao-e-teste"]
     assert no_match == {"total": 0, "topics": []}
     assert "unaccented" in (tools["list-topics"].description or "").lower()
+
+
+@pytest.mark.anyio
+async def test_mcp_search_and_get_question_support_ce_pf_items(tmp_path, monkeypatch):
+    monkeypatch.setattr("question_bank.mcp_server.config.OPENROUTER_API_KEY", "")
+    monkeypatch.delenv("QUESTION_BANK_USER", raising=False)
+
+    (tmp_path / "questions").mkdir()
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "tags.md").write_text(
+        "# Tags\n\n## Registry (seeded)\n\n"
+        "seguranca-da-informacao | Seguranca da Informacao | area\n"
+        "redes-de-computadores | Redes de Computadores | area\n",
+        encoding="utf-8",
+    )
+
+    image_file = tmp_path / "assets" / "pf-2018-area3-051.png"
+    image_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    q_ce_c = {
+        "id": "pf-2018-perito-area3-051",
+        "exam": "pf",
+        "year": 2018,
+        "number": 51,
+        "type": "ce",
+        "status": "active",
+        "stem": [
+            {"type": "text", "content": "Acerca de perícia digital e criptografia, julgue o item a seguir."},
+            {
+                "type": "image",
+                "src": "assets/pf-2018-area3-051.png",
+                "alt": "fluxo de assinatura digital com chave privada",
+            },
+            {
+                "type": "text",
+                "content": "A verificação de assinatura digital utiliza a chave pública do remetente.",
+            },
+        ],
+        "answer": "C",
+        "tags": ["seguranca-da-informacao"],
+    }
+    q_ce_e = {
+        "id": "pf-2018-perito-area3-052",
+        "exam": "pf",
+        "year": 2018,
+        "number": 52,
+        "type": "ce",
+        "status": "active",
+        "stem": [
+            {"type": "text", "content": "A respeito de protocolos de transporte, julgue o próximo item."},
+            {"type": "text", "content": "O protocolo UDP garante entrega ordenada de pacotes sem perdas."},
+        ],
+        "answer": "E",
+        "tags": ["redes-de-computadores"],
+    }
+    q_poscomp = {
+        "id": "poscomp-2018-20",
+        "exam": "poscomp",
+        "year": 2018,
+        "number": 20,
+        "type": "mc",
+        "status": "active",
+        "stem": "Assinatura digital e chave pública em criptografia assimétrica.",
+        "options": ["RSA", "AES"],
+        "answer": "A",
+        "tags": ["seguranca-da-informacao"],
+    }
+    for question in (q_ce_c, q_ce_e, q_poscomp):
+        (tmp_path / "questions" / f"{question['id']}.json").write_text(
+            json.dumps(question), encoding="utf-8"
+        )
+
+    answers_file = tmp_path / "data" / "users" / "default" / "answers.jsonl"
+    answers_file.parent.mkdir(parents=True)
+    answers_file.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in [
+                {
+                    "id": q_ce_c["id"],
+                    "given_answer": "C",
+                    "is_correct": True,
+                    "tags": ["seguranca-da-informacao"],
+                    "exam": "pf",
+                    "year": 2018,
+                    "session_id": "s-pf",
+                    "timestamp": "2026-04-01T10:00:00Z",
+                },
+                {
+                    "id": q_ce_e["id"],
+                    "given_answer": "C",
+                    "is_correct": False,
+                    "tags": ["redes-de-computadores"],
+                    "exam": "pf",
+                    "year": 2018,
+                    "session_id": "s-pf",
+                    "timestamp": "2026-04-01T10:05:00Z",
+                },
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    server = create_server(tmp_path)
+    async with Client(server, mode="legacy") as client:
+        hits = _tool_data(
+            await client.call_tool(
+                "search-questions",
+                {
+                    "objective": "assinatura digital chave publica",
+                    "filters": {"exam": "pf", "tags": ["seguranca-da-informacao"]},
+                    "limit": 5,
+                },
+            )
+        )
+        practice_c = _tool_data(await client.call_tool("get-question", {"id": q_ce_c["id"]}))
+        solution_c = _tool_data(
+            await client.call_tool("get-question", {"id": q_ce_c["id"], "view": "solution"})
+        )
+        solution_e = _tool_data(
+            await client.call_tool("get-question", {"id": q_ce_e["id"], "view": "solution"})
+        )
+        stats = _tool_data(await client.call_tool("get-stats"))
+
+    assert [hit["id"] for hit in hits] == [q_ce_c["id"]]
+    assert hits[0]["exam"] == "pf"
+    assert "perícia digital" in hits[0]["preview"]
+    assert "assinatura digital" in hits[0]["preview"]
+    assert "answer" not in hits[0]
+
+    assert practice_c["id"] == q_ce_c["id"]
+    assert practice_c["type"] == "ce"
+    assert practice_c["exam"] == "pf"
+    assert "answer" not in practice_c
+    assert "rubric" not in practice_c
+    assert "options" not in practice_c
+    assert isinstance(practice_c["stem"], list)
+    assert len(practice_c["stem"]) == 3
+    assert practice_c["stem"][1]["src"] == str(image_file.resolve())
+
+    assert solution_c["type"] == "ce"
+    assert solution_c["answer"] == "C"
+    assert solution_c["stem"][1]["src"] == str(image_file.resolve())
+    assert solution_e["type"] == "ce"
+    assert solution_e["answer"] == "E"
+
+    assert stats["overall"] == {"total": 2, "correct": 1, "incorrect": 1, "accuracy": 0.5}
+    assert stats["per_exam"] == [{"exam": "pf", "total": 2, "correct": 1, "incorrect": 1, "accuracy": 0.5}]
+    assert stats["per_tag"] == [
+        {"tag": "redes-de-computadores", "total": 1, "correct": 0, "incorrect": 1, "accuracy": 0.0},
+        {"tag": "seguranca-da-informacao", "total": 1, "correct": 1, "incorrect": 0, "accuracy": 1.0},
+    ]
+
