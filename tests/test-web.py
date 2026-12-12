@@ -892,6 +892,100 @@ def test_answer_grading_correct_wrong_duplicate(web_bank):
     assert sess1_records.json()[0]["question_id"] == q1["id"]
 
 
+def test_web_api_grades_ce_questions_and_rejects_invalid_answers(web_bank):
+    root, _ = web_bank
+    ce_q = {
+        "schema_version": 2,
+        "id": "pf-2018-51",
+        "exam": "pf",
+        "year": 2018,
+        "number": 51,
+        "type": "ce",
+        "status": "active",
+        "stem": [
+            {"type": "text", "content": "Em bancos de dados relacionais, uma chave primaria nao aceita valores nulos."},
+        ],
+        "answer": "C",
+        "rubric": "Definicao classica da restricao de integridade de entidade.",
+        "tags": ["databases", "sql"],
+    }
+    (root / "questions" / f"{ce_q['id']}.json").write_text(json.dumps(ce_q), encoding="utf-8")
+
+    app = create_app(root)
+    client = TestClient(app)
+    answers.create_user(root, "student")
+
+    # GET /api/questions?exam=pf returns the question with type == "ce"
+    list_res = client.get("/api/questions?exam=pf")
+    assert list_res.status_code == 200
+    listed = list_res.json()
+    assert len(listed) == 1
+    assert listed[0]["id"] == ce_q["id"]
+    assert listed[0]["type"] == "ce"
+
+    # GET /api/questions/{id} omits answer and rubric
+    detail_res = client.get(f"/api/questions/{ce_q['id']}")
+    assert detail_res.status_code == 200
+    detail = detail_res.json()
+    assert detail["id"] == ce_q["id"]
+    assert detail["type"] == "ce"
+    assert detail["stem"] == ce_q["stem"]
+    assert "answer" not in detail
+    assert "rubric" not in detail
+
+    # POST with lowercase "c" succeeds (200), grades True, and records normalized "C"
+    ok_res = client.post(
+        "/api/u/student/answer",
+        json={
+            "question_id": ce_q["id"],
+            "session_id": "ce-sess-1",
+            "given_answer": "c",
+        },
+    )
+    assert ok_res.status_code == 200
+    ok_body = ok_res.json()
+    assert ok_body["is_correct"] is True
+    assert ok_body["correct_answer"] == "C"
+    assert ok_body["record"]["given_answer"] == "C"
+    sess1 = client.get("/api/u/student/session/ce-sess-1").json()
+    assert len(sess1) == 1
+    assert sess1[0]["given_answer"] == "C"
+    assert sess1[0]["is_correct"] is True
+
+    # POST in a new session with "E" returns 200, is_correct: False, correct_answer: "C"
+    wrong_res = client.post(
+        "/api/u/student/answer",
+        json={
+            "question_id": ce_q["id"],
+            "session_id": "ce-sess-2",
+            "given_answer": "E",
+        },
+    )
+    assert wrong_res.status_code == 200
+    wrong_body = wrong_res.json()
+    assert wrong_body["is_correct"] is False
+    assert wrong_body["correct_answer"] == "C"
+    assert wrong_body["record"]["given_answer"] == "E"
+
+    # POST with "A" or "" returns 400 with error == "invalid_answer" and does NOT record an attempt
+    for idx, bad_answer in enumerate(("A", ""), start=3):
+        bad_res = client.post(
+            "/api/u/student/answer",
+            json={
+                "question_id": ce_q["id"],
+                "session_id": f"ce-sess-{idx}",
+                "given_answer": bad_answer,
+            },
+        )
+        assert bad_res.status_code == 400
+        assert bad_res.json()["error"] == "invalid_answer"
+        assert client.get(f"/api/u/student/session/ce-sess-{idx}").json() == []
+
+    recorded = answers.read_answers(answers.answers_path(root, "student"))
+    assert len(recorded) == 2
+    assert [r["given_answer"] for r in recorded] == ["C", "E"]
+
+
 def test_stats_ordering_and_activity(web_bank):
     root, (q1, _, q3) = web_bank
     app = create_app(root)

@@ -298,10 +298,21 @@ def create_app(bank_root: Path | None = None) -> Starlette:
 
         qtype = question.get("type", "mc")
         rubric = None
+        recorded_answer = str(given_answer)
         if qtype == "mc":
             correct_answer = str(question.get("answer", "")).strip().upper()
             student_answer = str(given_answer).strip().upper()
             is_correct = bool(student_answer and student_answer == correct_answer)
+        elif qtype == "ce":
+            correct_answer = str(question.get("answer", "")).strip().upper()
+            student_answer = str(given_answer).strip().upper()
+            if student_answer not in {"C", "E"}:
+                return JSONResponse(
+                    {"error": "invalid_answer", "message": "given_answer must be 'C' or 'E'"},
+                    status_code=400,
+                )
+            is_correct = student_answer == correct_answer
+            recorded_answer = student_answer
         elif qtype == "discursive":
             self_grade = body.get("self_grade")
             if self_grade not in {"correct", "partial", "wrong"}:
@@ -321,7 +332,7 @@ def create_app(bank_root: Path | None = None) -> Starlette:
         req_record: dict[str, Any] = {
             "question_id": qid,
             "session_id": session_id,
-            "given_answer": str(given_answer),
+            "given_answer": recorded_answer,
             "is_correct": is_correct,
         }
         if "time_spent" in body and body["time_spent"] is not None:
